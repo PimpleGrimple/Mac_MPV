@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# vspreview launcher wrapper
+set -euo pipefail
+
+BUNDLE="${VAPOURSYNTH_BUNDLE:-$HOME/.config/mpv/VapourSynth}"
+export DYLD_LIBRARY_PATH="$BUNDLE/lib:${DYLD_LIBRARY_PATH:-}"
+export VK_ICD_FILENAMES="$BUNDLE/scripts/MoltenVK_icd.json"
+export PYTHONPATH="$BUNDLE/scripts:${PYTHONPATH:-}"
+
+exec "$BUNDLE/venv/bin/vspreview" "$@"
