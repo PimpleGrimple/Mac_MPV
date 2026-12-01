@@ -187,8 +187,10 @@ EOF
   - **theintrodb.lua**: Skips TV show intro sequences using community timestamps.
   - **localchapters.lua**: Matches chapter titles for local opening/ending skips.
   - `Alt+s`: Toggle auto-skip | `Alt+R`: Force rescan.
-* **auto_brightness.lua**:
-  - Automatically adjusts target peak brightness for SDR, inverse tone mapping, and HDR on Liquid Retina / XDR displays.
+* **auto_brightness (`scripts/auto_brightness/`)**:
+  - Automatically adjusts display backlight and `target-peak` for SDR, inverse tone mapping, and HDR on Liquid Retina / XDR displays (`main.lua`).
+  - **CABC (Content-Adaptive Backlight Control) `[WIP]`**: Dynamic per-scene backlight dimming paired with reciprocal `OUTPUT`-stage shader gain compensation (`cabc.lua`, `cabc_gain.hook`, `hdr_analyse.py`) via pre-analyzed HDR curves or live Dolby Vision / HDR10+ metadata.
+  - `Alt+b`: Toggle CABC HUD | `Ctrl+g`: Toggle gain compensation | `Alt+l`: Toggle live mode | `Alt+x`: Export/analyze HDR curve.
 * **lut.lua**: Switch `.cube` / `.3dl` color grading LUTs in `~/.config/mpv/luts/` (`e` / `E`).
 * **battery.lua**: Monitors power state via `pmset` and toggles between high-power shaders and efficient battery profiles (`B`).
 * **replaygain.lua**: EBU R128 loudness normalization scanning via `ffmpeg` to `-14 LUFS`.

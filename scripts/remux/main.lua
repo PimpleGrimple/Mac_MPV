@@ -95,7 +95,7 @@ local TAG   = { video = "V", audio = "A", subtitle = "S" }
 local function set(...) local t = {} for _, v in ipairs({ ... }) do t[v] = true end return t end
 
 local CONTAINERS = {
-    { id = "mkv",  ext = "mkv",  fmt = "matroska", name = "Matroska (.mkv)" },
+    { id = "mkv",  ext = "mkv",  fmt = "matroska", name = "Matroska (.mkv)", sub = "srt" },
     { id = "mp4",  ext = "mp4",  fmt = "mp4",      name = "MPEG-4 (.mp4)",    sub = "mov_text" },
     { id = "mov",  ext = "mov",  fmt = "mov",      name = "QuickTime (.mov)", sub = "mov_text" },
     { id = "webm", ext = "webm", fmt = "webm",     name = "WebM (.webm)",     sub = "webvtt" },
@@ -106,7 +106,7 @@ for _, c in ipairs(CONTAINERS) do CONT[c.id] = c end
 -- Stream-copy compatibility of the non-MKV containers.
 local ALLOW = {
     mp4 = {
-        video = set("h264", "hevc", "av1", "vp9", "mpeg4", "mpeg2video", "mjpeg", "png"),
+        video = set("h264", "hevc", "av1", "mpeg4", "mjpeg", "png"),
         audio = set("aac", "mp3", "mp2", "ac3", "eac3", "alac", "opus", "flac"),
         subtitle = set("mov_text"),
     },
@@ -285,6 +285,8 @@ local function sync()
             if tr.external then file = tr["external-filename"] and abspath(tr["external-filename"]) or nil end
             if not file or is_url(file) then
                 skipped = skipped + 1
+            elseif not tr.external and tr["ff-index"] == nil then
+                -- Matroska attachments (e.g. cover.webp) have no ff-index; -map 0:t? handles them in MKV
             else
                 local key = file .. "#" .. (tr["ff-index"] or tr.id)
                 local t = S.known[key]
@@ -343,7 +345,8 @@ end
 ---------------------------------------------------------------------------
 
 local function needs_convert(t, cid)
-    if t.type ~= "subtitle" or cid == "mkv" then return false end
+    if t.type ~= "subtitle" then return false end
+    if cid == "mkv" then return t.codec == "mov_text" or t.codec == "eia_608" end
     return (not ALLOW[cid].subtitle[t.codec]) and TEXT_SUB[t.codec] or false
 end
 
@@ -352,7 +355,9 @@ local function check(t, cid)
     local nm = string.format("%s %s", label(t), short(t))
     if cid == "mkv" then
         if t.codec == "mov_text" or t.codec == "eia_608" then
-            return "warn", nm .. " may not stream-copy into MKV; if ffmpeg refuses, exclude it or use MP4/MOV"
+            if S.convert then return nil end
+            return "block", string.format("%s can't be copied into MKV. Enable text-sub conversion (to %s) or exclude it",
+                nm, CONT[cid].sub)
         end
         return nil
     end
@@ -557,13 +562,19 @@ local function build(bare)
         if m then a[#a + 1] = "-i"; a[#a + 1] = m; meta_idx = #inputs end
     end
 
+    local has_sub = false
     for _, t in ipairs(en) do
         a[#a + 1] = "-map"; a[#a + 1] = idx_of[t] .. ":" .. t.index
+        if t.type == "subtitle" then has_sub = true end
     end
     if S.container == "mkv" and has_main then
         a[#a + 1] = "-map"; a[#a + 1] = main_idx .. ":t?" -- fonts etc. for ASS
     end
     a[#a + 1] = "-c"; a[#a + 1] = "copy"
+    if has_sub then
+        -- prevent FFmpeg from flushing sparse subtitle packets out of order
+        a[#a + 1] = "-max_interleave_delta"; a[#a + 1] = "0"
+    end
 
     local mp4ish = (S.container == "mp4" or S.container == "mov")
     for i, t in ipairs(en) do
@@ -572,6 +583,9 @@ local function build(bare)
         a[#a + 1] = "-metadata:s:" .. s; a[#a + 1] = "title=" .. t.name
         if mp4ish then
             a[#a + 1] = "-metadata:s:" .. s; a[#a + 1] = "handler_name=" .. t.name
+            if t.codec == "hevc" then
+                a[#a + 1] = "-tag:" .. s; a[#a + 1] = "hvc1"
+            end
         end
         a[#a + 1] = "-disposition:" .. s; a[#a + 1] = disp_str(t)
         if S.convert and needs_convert(t, S.container) then

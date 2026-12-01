@@ -860,3 +860,173 @@ mp.register_script_message("auto-brightness-debug", function()
     msg.info("auto-brightness: " .. s)
     mp.osd_message("auto-brightness: " .. s, 6.0)
 end)
+
+msg.info(string.format("auto-brightness: loaded (baseline=%s)", tostring(brightness ~= nil)))
+
+-- ============================================================================
+-- OPTIONAL CABC INTEGRATION
+-- DELETE FROM THIS LINE TO THE END OF THE FILE TO REMOVE CABC.
+-- The code above intentionally contains no CABC-specific configuration.
+-- ============================================================================
+
+local utils = require("mp.utils")
+local HOME = os.getenv("HOME") or ""
+local SCRIPT_DIR = mp.get_script_directory()
+    or (HOME .. "/.config/mpv/scripts/auto_brightness")
+local CACHE_DIR = mp.command_native({"expand-path", "~~/cache/scripts/hdr_analysis/"})
+if type(CACHE_DIR) ~= "string" or CACHE_DIR == "" then
+    CACHE_DIR = HOME .. "/.config/mpv/cache/scripts/hdr_analysis/"
+end
+local SHADER_PATH = SCRIPT_DIR .. "/cabc_gain.hook"
+local saved_hdr_compute_peak = nil
+local forced_hdr_compute_peak = nil
+
+ctx.apply_dynamic_peak_policy = function()
+    local owner = ctx.hdr_owner
+    local want_off = owner
+        and owner.is_enabled and owner.is_enabled()
+        and owner.is_active and owner.is_active()
+        and owner.force_hdr_compute_peak_off
+        and owner.force_hdr_compute_peak_off()
+
+    if want_off then
+        if saved_hdr_compute_peak == nil then
+            saved_hdr_compute_peak = mp.get_property("hdr-compute-peak")
+        end
+        local current = mp.get_property("hdr-compute-peak")
+        forced_hdr_compute_peak = "no"
+        if current ~= "no" then
+            mp.set_property("hdr-compute-peak", "no")
+            msg.info(string.format(
+                "auto-brightness: CABC enabled -- forcing hdr-compute-peak=no (user config was '%s')",
+                tostring(saved_hdr_compute_peak)))
+        end
+    elseif saved_hdr_compute_peak ~= nil then
+        local current = mp.get_property("hdr-compute-peak")
+        if current == forced_hdr_compute_peak then
+            mp.set_property("hdr-compute-peak", saved_hdr_compute_peak)
+            msg.info(string.format(
+                "auto-brightness: CABC disabled -- restoring hdr-compute-peak='%s'",
+                tostring(saved_hdr_compute_peak)))
+        else
+            msg.info(string.format(
+                "auto-brightness: preserving user-changed hdr-compute-peak='%s'",
+                tostring(current)))
+        end
+        saved_hdr_compute_peak = nil
+        forced_hdr_compute_peak = nil
+    end
+end
+
+local function load_cabc()
+    local path = SCRIPT_DIR .. "/cabc.lua"
+    local chunk, err = loadfile(path)
+    if not chunk then
+        msg.error(string.format("auto-brightness: failed to load cabc.lua: %s", tostring(err)))
+        return nil
+    end
+    local ok, factory = pcall(chunk)
+    if not ok then
+        msg.error(string.format("auto-brightness: error running cabc.lua: %s", tostring(factory)))
+        return nil
+    end
+    if type(factory) ~= "function" then
+        msg.error("auto-brightness: cabc.lua did not return a factory function")
+        return nil
+    end
+    ctx.utils = utils
+    ctx.SCRIPT_DIR = SCRIPT_DIR
+    ctx.CACHE_DIR = CACHE_DIR
+    ctx.SHADER_PATH = SHADER_PATH
+    local ok2, mod = pcall(factory, ctx)
+    if not ok2 then
+        msg.error(string.format("auto-brightness: error constructing cabc.lua: %s", tostring(mod)))
+        return nil
+    end
+    return mod
+end
+
+local cabc = load_cabc()
+ctx.hdr_owner = cabc
+if cabc and ctx.on_owner_active_changed then
+    ctx.on_owner_active_changed()
+end
+
+if cabc then
+    local function bind_cabc_key(key, name, fn)
+        if type(fn) == "function" then
+            mp.add_forced_key_binding(key, name, fn)
+        else
+            msg.warn("auto-brightness: CABC binding '" .. name .. "' unavailable")
+        end
+    end
+
+    local function register_cabc_message(name, fn)
+        if type(fn) == "function" then
+            mp.register_script_message(name, fn)
+        else
+            msg.warn("auto-brightness: CABC message '" .. name .. "' unavailable")
+        end
+    end
+
+    bind_cabc_key("Alt+b", "toggle-cabc-hud", cabc.toggle_hud)
+    register_cabc_message("toggle-cabc-hud", cabc.toggle_hud)
+    bind_cabc_key("Ctrl+g", "toggle-cabc-gain", cabc.toggle_gain)
+    register_cabc_message("toggle-cabc-gain", cabc.toggle_gain)
+    bind_cabc_key("Alt+[", "cabc-floor-down", function() cabc.adjust_min_nits(-10) end)
+    bind_cabc_key("Alt+]", "cabc-floor-up", function() cabc.adjust_min_nits(10) end)
+    register_cabc_message("cabc-floor-down", function() cabc.adjust_min_nits(-10) end)
+    register_cabc_message("cabc-floor-up", function() cabc.adjust_min_nits(10) end)
+    bind_cabc_key("Alt+,", "cabc-trc-down", function() cabc.adjust_trc(-0.05) end)
+    bind_cabc_key("Alt+.", "cabc-trc-up", function() cabc.adjust_trc(0.05) end)
+    bind_cabc_key("Alt+/", "cabc-trc-toggle", cabc.toggle_trc)
+    register_cabc_message("cabc-trc-down", function() cabc.adjust_trc(-0.05) end)
+    register_cabc_message("cabc-trc-up", function() cabc.adjust_trc(0.05) end)
+    register_cabc_message("cabc-trc-toggle", cabc.toggle_trc)
+    bind_cabc_key("Alt+-", "cabc-decay-slower", function() cabc.adjust_decay_rate(-2) end)
+    bind_cabc_key("Alt+=", "cabc-decay-faster", function() cabc.adjust_decay_rate(2) end)
+    register_cabc_message("cabc-decay-slower", function() cabc.adjust_decay_rate(-2) end)
+    register_cabc_message("cabc-decay-faster", function() cabc.adjust_decay_rate(2) end)
+    bind_cabc_key("Alt+h", "cabc-toggle-highlights", cabc.toggle_highlight_mode)
+    bind_cabc_key("Alt+H", "cabc-toggle-highlights-upper", cabc.toggle_highlight_mode)
+    register_cabc_message("cabc-toggle-highlights", cabc.toggle_highlight_mode)
+    bind_cabc_key("Alt+x", "cabc-export-metadata", function() cabc.trigger_export(false) end)
+    register_cabc_message("cabc-export-metadata", function() cabc.trigger_export(false) end)
+    local function wrap_owner_toggle(fn)
+        return function(...)
+            if type(fn) == "function" then fn(...) end
+            if ctx.on_owner_active_changed then
+                ctx.on_owner_active_changed()
+            end
+        end
+    end
+
+    local toggle_live_cabc = wrap_owner_toggle(cabc.toggle_live_cabc)
+    bind_cabc_key("Alt+l", "cabc-toggle-live", toggle_live_cabc)
+    register_cabc_message("cabc-toggle-live", toggle_live_cabc)
+    bind_cabc_key("Alt+c", "cabc-toggle-peak-override", cabc.toggle_peak_override)
+    register_cabc_message("cabc-toggle-peak-override", cabc.toggle_peak_override)
+    mp.register_script_message("auto-brightness-cabc-debug", function()
+        local lines = {
+            string.format("cabc_shader_path=%s", SHADER_PATH),
+            "cabc: " .. (cabc.get_state and cabc.get_state() or "unknown"),
+        }
+        local shaders = mp.get_property_native("glsl-shaders") or {}
+        lines[#lines+1] = "glsl-shaders=[" .. table.concat(shaders, ", ") .. "]"
+        local s = table.concat(lines, "  |  ")
+        msg.info("auto-brightness: " .. s)
+        mp.osd_message("auto-brightness: " .. s, 6.0)
+    end)
+else
+    msg.error("auto-brightness: cabc.lua not loaded -- dynamic backlight disabled")
+end
+
+mp.register_event("shutdown", function()
+    if saved_hdr_compute_peak ~= nil then
+        if mp.get_property("hdr-compute-peak") == forced_hdr_compute_peak then
+            mp.set_property("hdr-compute-peak", saved_hdr_compute_peak)
+        end
+        saved_hdr_compute_peak = nil
+        forced_hdr_compute_peak = nil
+    end
+end)

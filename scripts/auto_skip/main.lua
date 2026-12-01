@@ -31,6 +31,7 @@
     An interval is { start_time, end_time, label, ending = bool|nil }.
 ]]
 local mp = require("mp")
+local utils = require("mp.utils")
 
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 package.path = dir .. "?.lua;" .. package.path

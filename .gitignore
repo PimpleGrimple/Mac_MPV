@@ -32,7 +32,8 @@ VapourSynth/bin/*
 .vscode/
 
 # Archives and custom builds
-archive/deprecated/
+archive/deprecated/*
+!archive/deprecated/native_res.lua
 archive/depricated/
 archive/index/
 custom-build-*/

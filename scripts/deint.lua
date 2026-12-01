@@ -1,6 +1,9 @@
 local msg = require "mp.msg"
 local options = require "mp.options"
 local utils = require "mp.utils"
+local NNEDI_WEIGHTS = mp.command_native({ "expand-path", "~~/VapourSynth/models/nnedi3/nnedi3_weights.bin" })
+-- Optional VapourSynth filter (requires VapourSynth + deint-tdeintmod.vpy):
+-- local TDEINTMOD_VPY = mp.command_native({ "expand-path", "~~/VapourSynth/presets/deint-tdeintmod.vpy" })
 
 -- Publishes user-data/deint (boolean): true while one of our filters runs.
 
@@ -9,16 +12,12 @@ local utils = require "mp.utils"
 -- Raise cthresh / swap pc_n for cleaner sources.
 local FIELDMATCH = "fieldmatch=order={o}:combmatch=full:cthresh=8:mode="
 local BWDIF      = "bwdif=mode=1:parity={o}:deint=interlaced"
-
 -- Alternative interlacers, swap in for BWDIF:
---  nnedi   anime line art / text; shimmers on grain (qual=fast is 2x faster)
---          "nnedi=weights=~/.config/mpv/VapourSynth/models/nnedi3/nnedi3_weights.bin:nns=n32:qual=slow:field={field}:deint=interlaced"
---  estdif  very fast edge-directed; plastic on fine detail
---          "estdif=mode=field:parity={o}:deint=interlaced"
---  w3fdif  natural live-action motion; soft on anime
---          "w3fdif=filter=complex"
---  mcdeint smooth slow pans; warps anime / fast cuts
---          "yadif=mode=1:parity={o}:deint=interlaced,mcdeint=mode=medium:parity=-1"
+-- local TDEINTMOD  = "vapoursynth=file={tdeintmod}:buffered-frames=16:user-data={o}"
+local NNEDI      = "nnedi=weights={weights}:nns=n32:qual=slow:field={field}:deint=interlaced"
+local ESTDIF     = "estdif=mode=field:parity={o}:deint=interlaced"
+local W3FDIF     = "w3fdif=filter=complex"
+local MCDEINT    = "yadif=mode=1:parity={o}:deint=interlaced,mcdeint=mode=medium:parity=-1"
 
 -- One table drives everything: filter template (f), OSD text (label) and the
 -- vf label (the id, shown as "@telecine:" in the info panel). No f = no filter.
@@ -80,7 +79,8 @@ local function remove_ours()
     local vf = mp.get_property_native("vf") or {}
     local keep = {}
     for _, f in ipairs(vf) do
-        local c = CHAINS[f.label or ""]
+        local base = (f.label or ""):gsub("%-fm$", "")
+        local c = CHAINS[base]
         if not (c and c.f) then keep[#keep + 1] = f end
     end
     if #keep ~= #vf then mp.set_property_native("vf", keep) end
@@ -102,26 +102,49 @@ local function set_hwdec(filtering)
 end
 
 -- id: chain id or nil (nil = no filter).
+local function expand_template(tpl, order)
+    local o = order or "auto"
+    return tpl:gsub("{o}", o)
+              :gsub("{field}", o == "bff" and "bf" or "tf")
+              :gsub("{weights}", function() return NNEDI_WEIGHTS end)
+              :gsub("{tdeintmod}", function() return TDEINTMOD_VPY end)
+end
+
 local function apply(id, order)
     local c = id and CHAINS[id]
-    local vf
+    local vfs
     if c and c.f then
-        local o = order or "auto"
-        vf = "lavfi=[" .. c.f:gsub("{o}", o):gsub("{field}", o == "bff" and "bf" or "tf") .. "]"
+        local expanded = expand_template(c.f, order)
+        local vs_pos = expanded:find("vapoursynth=", 1, true)
+        if vs_pos == 1 then
+            vfs = { expanded }
+        elseif vs_pos then
+            local lavfi_part = expanded:sub(1, vs_pos - 1):gsub(",$", "")
+            local vs_part = expanded:sub(vs_pos)
+            vfs = { "lavfi=[" .. lavfi_part .. "]", vs_part }
+        else
+            vfs = { "lavfi=[" .. expanded .. "]" }
+        end
     end
 
     -- Native boolean on purpose: a string "no" would be truthy in profile-cond.
-    local deint = vf ~= nil
+    local deint = vfs ~= nil
     if deint ~= published then
         published = deint
         mp.set_property_native("user-data/deint", deint)
     end
-    if vf == active_vf then return end
+    local sig = vfs and table.concat(vfs, ";") or nil
+    if sig == active_vf then return end
 
     remove_ours()
-    active_vf = vf
+    active_vf = sig
     set_hwdec(deint)
-    if vf then mp.commandv("vf", "add", "@" .. id .. ":" .. vf) end
+    if vfs then
+        for i, vf in ipairs(vfs) do
+            local label = (#vfs > 1 and i == 1) and (id .. "-fm") or id
+            mp.commandv("vf", "add", "@" .. label .. ":" .. vf)
+        end
+    end
 end
 
 local function apply_scan(s)

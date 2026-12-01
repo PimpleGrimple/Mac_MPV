@@ -6,6 +6,15 @@ local save_on_pause   = true  -- Save immediately when paused
 local reset_at_end    = true  -- Reset resume position when media finishes
 local reset_type      = "strip" -- "strip" (keep watchlater options) or "delete" (remove file)
 local percent_pos     = 90    -- Threshold percentage (0-100) to consider finished
+-- Files whose names match any of these are treated as series episodes:
+-- the position is never reset. Lua patterns (not regex), matched
+-- case-insensitively against the filename only. Add new ones as you go.
+local keep_patterns = {
+    "s%d+[%s%._%-]*e%d+",     -- S01E03, S01-E03, S01 E03, s1.e3
+    "%f[%w]e%d+%f[%W]",       -- standalone E01 (not inside a word)
+    "%f[%w]ep%d+%f[%W]",      -- EP01
+    "episode[%s%._%-]*%d+",   -- Episode 3
+}
 
 -- Force required config
 mp.set_property_bool("write-filename-in-watch-later-config", true)
@@ -111,16 +120,31 @@ local function perform_reset(file_path)
     mp.set_property_bool("save-position-on-quit", false)
 end
 
+local function keep_progress(file_path)
+    if not file_path then return false end
+    local _, name = utils.split_path(file_path)
+    name = (name or file_path):lower()
+    for _, pat in ipairs(keep_patterns) do
+        if name:find(pat) then return true end
+    end
+    return false
+end
+
 local function save_or_delete()
     if not current_path then return end
 
     local eof = mp.get_property_bool("eof-reached")
     local percent = mp.get_property_number("percent-pos")
-    local finished = reset_at_end and (eof or (percent and percent >= percent_pos and percent > 0))
+    local keep = keep_progress(current_path)
+    local finished = reset_at_end and not keep
+                 and (eof or (percent and percent >= percent_pos and percent > 0))
+
+    mp.msg.info(string.format("auto_save: keep=%s eof=%s pct=%s finished=%s",
+        tostring(keep), tostring(eof), tostring(percent), tostring(finished)))
 
     if finished and can_delete then
         perform_reset(current_path)
-    elseif constant_saving then
+    elseif constant_saving or keep then
         save()
     end
 
