@@ -23,19 +23,20 @@ local lists = {
     opening_patterns    = {
         "^%s*op%s*%d+%s*$",
         "^%s*opening%s*%d+%s*$",
+        "^%s*opening%s*/.*$",
     },
 
     ending_words        = {
-        "ending", "ed", "nced", "credits", "outro", "end roll",
-        "エンディング", "結び", "closing"
+        "ending", "ed", "nced", "credits","credits start","credits end", "outro", "end roll", "エンディング", "結び", "closing"
     },
     ending_patterns     = {
         "^%s*ed%s*%d+%s*$",
         "^%s*ending%s*%d+%s*$",
+        "^%s*ending%s*/.*$",
     },
 
     preview_words       = {
-        "preview", "pv", "trailer", "next episode",
+        "preview", "pv", "trailer", "next episode", "next episode preview",
         "予告", "次回予告", "jikai", "yokoku",
     },
     preview_patterns    = {

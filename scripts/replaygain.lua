@@ -19,8 +19,8 @@ local opts = {
 options.read_options(opts, "replaygain")
 
 -- PER-DEVICE SLIDER STEP (macOS system volume, 1-16 like the menu bar slider)
--- match = case-insensitive substring of the device's description OR name/id
--- (see `mpv --audio-device=help`). Applied once each time the device appears.
+-- match = case-insensitive substring of the output device's name (as shown in
+-- the Sound menu). Applied each time the device becomes the main output.
 local slider_devices = {
     { match = "earwaxplug", step = 5 },
  -- { match = "coreaudio/AppleUSBAudioEngine", step = 10 },
@@ -396,18 +396,34 @@ scan_current = function(is_auto)
     if is_stream then
         local pid = mp.get_property("pid") or "0"
         local temp_dir = os.getenv("TEMP") or os.getenv("TMP") or "/tmp"
-        local tmp_dump = utils.join_path(temp_dir, string.format("mpv_cache_dump_%s_%d.mkv", pid, my_id))
+        -- Matroska refuses to write its header when a stream's sample rate isn't known yet
+        -- ("matroska: sample rate not set"), which is common for web streams. MPEG-TS and NUT
+        -- don't need it, so try those first and fall back through the list.
+        local dump_exts = { "ts", "nut", "mka" }
 
         if not is_auto then mp.osd_message("Dumping cache in background...", 2) end
-        mp.command_native_async({"dump-cache", "0", "999999", tmp_dump}, function(success)
-            if my_id ~= scan_id then os.remove(tmp_dump) return end
-            if not success then
-                scanning = false
-                mp.osd_message("Cache dump failed", 3)
-                return
-            end
-            run_ffmpeg(tmp_dump, tmp_dump)
-        end)
+
+        local function try_dump(i)
+            local tmp_dump = utils.join_path(temp_dir,
+                string.format("mpv_cache_dump_%s_%d.%s", pid, my_id, dump_exts[i]))
+            mp.command_native_async({"dump-cache", "0", "999999", tmp_dump}, function(success)
+                if my_id ~= scan_id then os.remove(tmp_dump) return end
+                if not success then
+                    os.remove(tmp_dump)
+                    if dump_exts[i + 1] then
+                        msg.warn("replaygain: cache dump to ." .. dump_exts[i] ..
+                                 " failed, retrying as ." .. dump_exts[i + 1])
+                        try_dump(i + 1)
+                        return
+                    end
+                    scanning = false
+                    mp.osd_message("Cache dump failed", 3)
+                    return
+                end
+                run_ffmpeg(tmp_dump, tmp_dump)
+            end)
+        end
+        try_dump(1)
     else
         if not is_auto then mp.osd_message("Scanning loudness…", 999) end
         run_ffmpeg(orig_path, nil)
@@ -481,31 +497,54 @@ local function apply_slider(i, rule)
         end)
 end
 
-local function maybe_apply_slider()
-    local haystacks = {}
-    for _, d in ipairs(mp.get_property_native("audio-device-list") or {}) do
-        haystacks[#haystacks + 1] = ((d.description or "") .. " " .. (d.name or "")):lower()
-    end
-    local applied_one = false
+local output_busy, output_again = false, false
+
+local function on_default_output(name)
+    local hay = name:lower()
+    local matched = false
     for i, rule in ipairs(slider_devices) do
-        local needle, present = tostring(rule.match or ""):lower(), false
-        if needle ~= "" then
-            for _, h in ipairs(haystacks) do
-                if h:find(needle, 1, true) then present = true break end
-            end
-        end
-        if not present then
-            slider_applied[i] = false
-        elseif not slider_applied[i] and not applied_one then
-            apply_slider(i, rule)
-            applied_one = true
+        local needle = tostring(rule.match or ""):lower()
+        if not matched and needle ~= "" and hay:find(needle, 1, true) then
+            matched = true
+            if not slider_applied[i] then apply_slider(i, rule) end
+        else
+            slider_applied[i] = false  -- not the main output: re-arm
         end
     end
 end
 
+local function default_output_name(json)
+    local data = utils.parse_json(json or "")
+    for _, group in ipairs(data and data.SPAudioDataType or {}) do
+        for _, d in ipairs(group._items or {}) do
+            if d.coreaudio_default_audio_output_device == "spaudio_yes" then return d._name end
+        end
+    end
+end
+
+local function check_output()
+    if #slider_devices == 0 then return end
+    if output_busy then output_again = true return end  -- changed mid-query: ask again after
+    output_busy = true
+    mp.command_native_async({ name = "subprocess", playback_only = false,
+        args = { "/usr/sbin/system_profiler", "SPAudioDataType", "-json" },
+        capture_stdout = true },
+    function(ok, res)
+        output_busy = false
+        if output_again then
+            output_again = false
+            check_output()
+            return
+        end
+        local name = ok and res and res.status == 0 and default_output_name(res.stdout)
+        if name then on_default_output(name)
+        else msg.warn("slider: couldn't read the main output device") end
+    end)
+end
+
 options.read_options(opts, "replaygain", function()
     evaluate_auto_scan()
-    maybe_apply_slider()
+    check_output()
 end)
 
 -- LOAD
@@ -651,7 +690,11 @@ mp.register_event("playback-restart", function()
     evaluate_auto_scan()
 end)
 
-mp.observe_property("audio-device-list", "native", function() maybe_apply_slider() end)
+-- mpv's CoreAudio listener fires this when the main output changes. It must be
+-- observed as "none": "native" drops the event if the list itself is unchanged.
+-- Reading it once is what starts that listener; observing as "none" never reads it.
+mp.observe_property("audio-device-list", "none", check_output)
+mp.get_property_native("audio-device-list")
 
 -- track-list fires several times while a file opens; the file-loaded property
 -- is false until the file is fully loaded, so this is a safe gate. No shadow flag needed.

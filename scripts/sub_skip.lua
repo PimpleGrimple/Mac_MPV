@@ -1,12 +1,13 @@
 local msg = require("mp.msg")
 
 local cfg = {
-	default_state = false,   -- true: auto-skip is on when mpv starts, false: off (toggle with \)
-	skip_mode = "speed",     -- "speed": fast-forward through gaps, "seek": jump to the next subtitle
-	min_skip_interval = 1.5, -- seconds; gaps shorter than this are not skipped
-	speed_skip_speed = 2.5,  -- playback speed used during gaps in "speed" mode
-	lead_in = 0,             -- seconds to wait after a subtitle ends before speeding up
-	lead_out = 1.4           -- seconds before the next subtitle to return to normal speed
+	default_state = false,     -- true: auto-skip is on when mpv starts, false: off (toggle with \)
+	skip_mode = "speed",       -- "speed": fast-forward through gaps, "seek": jump to the next subtitle
+	min_skip_interval = 0.5,   -- gaps shorter than this (in seconds) are not skipped
+	speed_skip_speed = "auto", -- "auto" to match display refresh rate, or a manual number like 2.5
+	max_auto_speed = 4.0,      -- upper ceiling when speed_skip_speed is set to "auto"
+	lead_in = 0,               -- seconds to wait after a subtitle ends before speeding up
+	lead_out = 0.5             -- seconds before the next subtitle to return to normal speed
 }
 require("mp.options").read_options(cfg, nil)
 
@@ -14,7 +15,20 @@ if cfg.skip_mode ~= "speed" and cfg.skip_mode ~= "seek" then
 	msg.warn("skip_mode must be \"speed\" or \"seek\", got \"" .. tostring(cfg.skip_mode) .. "\"; using \"speed\"")
 	cfg.skip_mode = "speed"
 end
-cfg.speed_skip_speed = math.max(0.1, math.min(100, cfg.speed_skip_speed))
+
+if tostring(cfg.speed_skip_speed):lower() == "auto" then
+	cfg.speed_skip_speed = "auto"
+else
+	local parsed = tonumber(cfg.speed_skip_speed)
+	if parsed then
+		cfg.speed_skip_speed = math.max(0.1, math.min(100, parsed))
+	else
+		msg.warn("speed_skip_speed must be \"auto\" or a number, got \"" .. tostring(cfg.speed_skip_speed) .. "\"; using \"auto\"")
+		cfg.speed_skip_speed = "auto"
+	end
+end
+
+cfg.max_auto_speed = math.max(1.25, math.min(100, tonumber(cfg.max_auto_speed) or 4.0))
 cfg.min_skip_interval = math.max(cfg.min_skip_interval, 0)
 
 local active = cfg.default_state
@@ -26,6 +40,30 @@ local last_sub_end, next_sub_start
 local is_processing = false
 local last_poll = 0
 local POLL_INTERVAL = 0.5 -- seconds (wall clock) between next-sub lookups when none is known yet
+
+local function resolve_skip_speed()
+	if cfg.speed_skip_speed ~= "auto" then
+		return cfg.speed_skip_speed
+	end
+
+	-- Prefer estimated-vf-fps so deinterlacing/vf filters are accounted for
+	local vfps = mp.get_property_number("estimated-vf-fps") or mp.get_property_number("container-fps") or 0
+	local dfps = mp.get_property_number("display-fps") or mp.get_property_number("estimated-display-fps") or 60
+	if vfps <= 0 or dfps <= 0 then
+		return 2.0
+	end
+
+	-- 1.002 tolerance prevents NTSC 23.976/29.97 from rounding down (e.g. 59.94 -> 60)
+	local max_ratio = (dfps * 1.002) / vfps
+	local auto_speed = math.floor(max_ratio * 4) / 4
+
+	-- Do not speed up if the video is already at/above the display's refresh limit
+	if auto_speed < 1.25 then
+		return nil
+	end
+
+	return math.min(auto_speed, cfg.max_auto_speed)
+end
 
 function calc_next_delay()
 	local was_visible = mp.get_property_bool("sub-visibility")
@@ -58,10 +96,17 @@ function handle_tick(_, time_pos)
 
 	if not sped_up then
 		if time_pos > last_sub_end + cfg.lead_in then
-			initial_speed = mp.get_property_number("speed")
+			local target_speed = resolve_skip_speed()
+			local current_speed = mp.get_property_number("speed", 1)
+			if not target_speed or target_speed <= current_speed then
+				end_skip()
+				return
+			end
+
+			initial_speed = current_speed
 			initial_video_sync = mp.get_property("video-sync")
 			mp.set_property("video-sync", "desync")
-			mp.set_property_number("speed", cfg.speed_skip_speed)
+			mp.set_property_number("speed", target_speed)
 			sped_up = true
 		end
 	elseif next_sub_start == nil then
@@ -88,9 +133,13 @@ function end_skip()
 	mp.unobserve_property(handle_tick)
 	-- only touch speed/video-sync if this script actually changed them
 	if sped_up then
-		mp.set_property_number("speed", initial_speed)
+		if initial_speed then
+			mp.set_property_number("speed", initial_speed)
+		end
 		mp.set_property("video-sync", "audio")
-		mp.set_property("video-sync", initial_video_sync)
+		if initial_video_sync then
+			mp.set_property("video-sync", initial_video_sync)
+		end
 	end
 	skipping = false
 	sped_up = false
@@ -176,6 +225,7 @@ end
 mp.add_key_binding("\\", "toggle", toggle_script)
 
 function switch_mode()
+	if skipping then end_skip() end
 	seek_skip = not seek_skip
 	mp.osd_message("Seek skip " .. (seek_skip and "enabled" or "disabled"))
 end

@@ -29,24 +29,25 @@ local function reconcile(want_battery)
     if want_battery then
         if battery_applied then return true end
         -- Flip the flag BEFORE applying the profile so any auto-profile
-        -- that depends on it (e.g. shader profiles) unapplies first. That
+        -- that depends on it (e.g. shader/vf profiles) unapplies first. That
         -- way the battery profile's restore-point backup captures an
-        -- already-clean shader list, not the current file's shaders.
+        -- already-clean shader and vf list, not the current file's.
         mp.set_property_bool("user-data/battery", true)
         if mp.command("apply-profile battery") then
             battery_applied = true
             return true
         end
-        -- Apply failed: leave the flag as true so shaders stay off while
+        -- Apply failed: leave the flag as true so shaders/vf stay off while
         -- we retry on the next tick (we're physically on battery either way).
     else
         if not battery_applied then return true end
         if mp.command("apply-profile battery restore") then
             battery_applied = false
-            -- Restore may bring back stale shaders captured in an older
-            -- backup. Clear them, then flip the flag so the shader profile
-            -- re-applies with the correct set for the current resolution.
+            -- Restore may bring back stale shaders or filters captured in an older
+            -- backup. Clear them, then flip the flag so auto-profiles
+            -- re-apply with the correct set for the current file/resolution.
             mp.commandv("change-list", "glsl-shaders", "clr", "")
+            mp.commandv("change-list", "vf", "clr", "")
             mp.set_property_bool("user-data/battery", false)
             return true
         end
@@ -102,6 +103,58 @@ local function on_playback_restart()
         mp.command("apply-profile battery")
     end
     check()
+end
+
+-- Drift guard: auto-profiles (tempo-sync, HDR, smooth-motion, ...) can set an
+-- option the battery profile also sets, after battery was applied. Whatever
+-- the battery profile contains is read live from `profile-list`, so editing
+-- [battery] in mpv.conf needs no change here. When any of its options drifts
+-- while on battery, re-apply it (profile-restore=copy keeps the original
+-- backup, so the later restore is still clean).
+local battery_opts = {}   -- option -> value the battery profile wants
+local drift_pending = nil
+
+local function load_battery_opts()
+    for _, p in ipairs(mp.get_property_native("profile-list") or {}) do
+        if p.name == "battery" then
+            for _, o in ipairs(p.options or {}) do
+                if not o.key:find("^profile") then battery_opts[o.key] = o.value end
+            end
+        end
+    end
+end
+
+local function drifted(key, want)
+    local cur = mp.get_property_native(key)
+    if type(cur) == "table" then            -- list options (glsl-shaders, vf)
+        return want == "" and #cur > 0
+    end
+    local cs = mp.get_property(key)
+    if cs == nil then return false end
+    local a, b = tonumber(cs), tonumber(want)
+    if a and b then return math.abs(a - b) > 1e-9 end
+    return cs ~= want
+end
+
+local function enforce()
+    drift_pending = nil
+    if not (battery_applied and enabled) then return end
+    for key, want in pairs(battery_opts) do
+        if drifted(key, want) then
+            mp.command("apply-profile battery")
+            return
+        end
+    end
+end
+
+local function on_option_change()
+    if drift_pending or not (battery_applied and enabled) then return end
+    drift_pending = mp.add_timeout(0.1, enforce)   -- debounce profile bursts
+end
+
+load_battery_opts()
+for key in pairs(battery_opts) do
+    mp.observe_property(key, "none", on_option_change)
 end
 
 mp.register_event("playback-restart", on_playback_restart)

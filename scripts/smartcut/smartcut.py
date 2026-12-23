@@ -111,10 +111,12 @@ MKVPROPEDIT_BIN = _find_bin("mkvpropedit", required=False)  # optional: brew ins
 CUT_MARKS = "frames"
 FRAME_CHECK_TOLERANCE = 1           # max allowed frame-number vs timestamp disagreement, in frames
 # Timestamp mode only: frames added after the frame found at mark B's timestamp.
-# mpv's time-pos reads behind the frame on screen, so 1 is the usual value.
-# 0 = cut ends on the frame at the timestamp itself; use it if cuts end 1 frame late.
-# Frame-number mode never adds any.
-END_FRAME_OFFSET = 1
+# Timestamp mode only (live playback, NOT paused/frame-stepped cuts):
+# frames to add after the nearest frame at mark A / mark B. Both are 0 by
+# default because paused/frame-stepped time-pos is already on the displayed
+# frame (and smartcut_lib includes the end frame). Frame-number mode never adds any.
+START_FRAME_OFFSET = 0
+END_FRAME_OFFSET = 0
 
 # --- After each Smart Cut ---
 SELF_CHECK = True                   # verify the result: keyframe start, frame count, audio/video alignment
@@ -194,7 +196,7 @@ def log(msg):
 # ── Overrides from smartcut.conf ─────────────────────────────────────────────
 _CONF_PATH = os.path.expanduser("~/.config/mpv/script-opts/smartcut.conf")
 _CONF_OPTIONS = (
-    "CUT_MARKS", "FRAME_CHECK_TOLERANCE", "END_FRAME_OFFSET", "SELF_CHECK", "STRIP_STALE_TAGS",
+    "CUT_MARKS", "FRAME_CHECK_TOLERANCE", "START_FRAME_OFFSET", "END_FRAME_OFFSET", "SELF_CHECK", "STRIP_STALE_TAGS",
     "SMARTCUT_CRF", "SMARTCUT_PRESET", "SMARTCUT_PRESET_AV1",
     "COMPRESS_CRF", "COMPRESS_PRESET", "COMPRESS_PRESET_AV1", "COMPRESS_ENCODER",
     "EDGE_TRIM", "PAN_MINOR_PX", "PAN_STEP_PX", "PNG_COMPRESS_LEVEL",
@@ -204,7 +206,8 @@ _CONF_OPTIONS = (
 _CONF_NONE_OK = ("COMPRESS_ENCODER", "SMARTCUT_CRF", "SMARTCUT_PRESET", "SMARTCUT_PRESET_AV1")
                                                       # these accept "auto"/"none" -> None (keep the default)
 _CONF_TYPES = {"SMARTCUT_CRF": int, "SMARTCUT_PRESET": str, "SMARTCUT_PRESET_AV1": int}  # defaults are None
-_CONF_RANGES = {"SMARTCUT_CRF": (0, 63), "SMARTCUT_PRESET_AV1": (0, 13), "END_FRAME_OFFSET": (0, 5)}
+_CONF_RANGES = {"SMARTCUT_CRF": (0, 63), "SMARTCUT_PRESET_AV1": (0, 13),
+                "START_FRAME_OFFSET": (0, 5), "END_FRAME_OFFSET": (0, 5)}
 _CONF_CHOICES = {
     "CUT_MARKS": ("frames", "timestamp"),
     "SMARTCUT_PRESET": ("ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -669,7 +672,8 @@ def _install_seam_encoder_overrides():
 _install_seam_encoder_overrides()
 
 
-def smart_cut(input_path, start, end, output_path, start_frame=None, end_frame=None):
+def smart_cut(input_path, start, end, output_path, start_frame=None, end_frame=None,
+              start_paused=False, end_paused=False):
     """Frame-accurate smart cut using the bundled smartcut_lib (PyAV-based).
 
     Only the GOP-edge slivers are re-encoded (CRF/preset: see SMARTCUT_CRF /
@@ -758,45 +762,55 @@ def smart_cut(input_path, start, end, output_path, start_frame=None, end_frame=N
         try:
             _src = _SCMediaContainer(effective_input)
             try:
-                _end_is_exact_frame = False  # True only when mpv's end frame number was accepted
+                _end_is_exact_frame = False  # True only when mpv's frame numbers were accepted
                 if use_frames:
-                    _cand_start = _src.video_frame_times[min(eff_sf, len(_src.video_frame_times)-1)] - _src.start_time
-                    _cand_end   = _src.video_frame_times[min(eff_ef, len(_src.video_frame_times)-1)] - _src.start_time
-                    # Safety check: if a frame number is more than FRAME_CHECK_TOLERANCE
-                    # frames away from mpv's timestamp for that mark, discard the frame
-                    # numbers and trust the timestamps.
                     _ft = _src.video_frame_times
-                    def _gap(i):  # duration of the frame at index i (seconds)
-                        i = max(0, min(i, len(_ft) - 2))
-                        return float(_ft[i + 1] - _ft[i])
-                    _tol_s = max(_gap(eff_sf), _gap(eff_ef)) * FRAME_CHECK_TOLERANCE
-                    if abs(float(_cand_start) - eff_start) > _tol_s + 1e-6 or abs(float(_cand_end) - eff_end) > _tol_s + 1e-6:
-                        log(f"  [warn] Frame indices ({eff_sf}→{eff_ef}) disagree with timestamps ({eff_start:.3f}→{eff_end:.3f}s) by more than {FRAME_CHECK_TOLERANCE} frame. Using timestamps.")
+                    if not _ft.size or eff_sf >= len(_ft) or eff_ef >= len(_ft):
+                        log(f"  [warn] Frame indices ({eff_sf}→{eff_ef}) out of range (0..{max(0, len(_ft) - 1)}). Using timestamps.")
                         _t_start = _SCFrac(eff_start).limit_denominator(1_000_000)
                         _t_end   = _SCFrac(eff_end).limit_denominator(1_000_000)
                     else:
-                        _t_start = _cand_start
-                        _t_end   = _cand_end
-                        _end_is_exact_frame = True
+                        _cand_start = _ft[eff_sf] - _src.start_time
+                        _cand_end   = _ft[eff_ef] - _src.start_time
+                        # Safety check: if a frame number is more than FRAME_CHECK_TOLERANCE
+                        # frames away from mpv's timestamp for that mark, discard the frame
+                        # numbers and trust the timestamps.
+                        def _gap(i):  # duration of the frame at index i (seconds)
+                            i = max(0, min(i, len(_ft) - 2))
+                            return float(_ft[i + 1] - _ft[i])
+                        _tol_s = max(_gap(eff_sf), _gap(eff_ef)) * FRAME_CHECK_TOLERANCE
+                        if abs(float(_cand_start) - eff_start) > _tol_s + 1e-6 or abs(float(_cand_end) - eff_end) > _tol_s + 1e-6:
+                            log(f"  [warn] Frame indices ({eff_sf}→{eff_ef}) disagree with timestamps ({eff_start:.3f}→{eff_end:.3f}s) by more than {FRAME_CHECK_TOLERANCE} frame. Using timestamps.")
+                            _t_start = _SCFrac(eff_start).limit_denominator(1_000_000)
+                            _t_end   = _SCFrac(eff_end).limit_denominator(1_000_000)
+                        else:
+                            _t_start = _cand_start
+                            _t_end   = _cand_end
+                            _end_is_exact_frame = True
                 else:
                     _t_start = _SCFrac(eff_start).limit_denominator(1_000_000)
                     _t_end   = _SCFrac(eff_end).limit_denominator(1_000_000)
 
-                # START: Frame-accurate cut. Snap to the exact frame at or after mark A.
-                # If mark A is on a keyframe, smartcut remuxes with 0 re-encoding.
-                # If mark A is mid-GOP, smartcut re-encodes only the tiny head seam at
-                # the configured quality without dropping any user-selected content.
-                _snap_start = _src.get_frame_time_at_or_after(_t_start)
-
-                # END, frame-number mode: _t_end IS the exact frame the user marked, so
-                # the cut ends right after it. No compensation.
-                # END, timestamp mode: mpv's time-pos (and estimated-vpts) lags behind the
-                # frame actually displayed on screen, so END_FRAME_OFFSET frames (default 1)
-                # are added after the frame found at the timestamp.
-                _last_frame = _src.get_frame_time_at_or_after(_t_end)
-                if not _end_is_exact_frame:
-                    for _ in range(END_FRAME_OFFSET):
-                        _last_frame = _src.get_frame_time_at_or_after(_last_frame + _SCFrac(1, 1000))
+                # START & END snapping:
+                # - Frame-number mode (_end_is_exact_frame): _t_start and _t_end are
+                #   already exact frame PTSs from video_frame_times. No offset applied.
+                # - Timestamp mode: snap to the nearest frame (get_next_frame_time)
+                #   so +/-1ms jitter doesn't skip a frame, then apply any live-playback
+                #   START_FRAME_OFFSET / END_FRAME_OFFSET (0 by default).
+                if _end_is_exact_frame:
+                    _snap_start = _t_start
+                    _last_frame = _t_end
+                else:
+                    _snap_start = _src.get_next_frame_time(_t_start)
+                    if not start_paused:
+                        for _ in range(START_FRAME_OFFSET):
+                            _snap_start = _src.get_frame_time_at_or_after(_snap_start + _SCFrac(1, 1000))
+                    _last_frame = _src.get_next_frame_time(_t_end)
+                    if not end_paused:
+                        for _ in range(END_FRAME_OFFSET):
+                            _last_frame = _src.get_frame_time_at_or_after(_last_frame + _SCFrac(1, 1000))
+                if _last_frame < _snap_start:
+                    _last_frame = _snap_start
                 _snap_end = _last_frame + _EPSILON
 
                 _head_ms = float(_snap_start - _t_start) * 1000
@@ -808,8 +822,10 @@ def smart_cut(input_path, start, end, output_path, start_frame=None, end_frame=N
 
                 _segs = [(_snap_start, _snap_end)]
                 # Frames the output should contain: those with start <= pts < end.
-                _expected_frames = (bisect_left(_src.video_frame_times, _snap_end)
-                                    - bisect_left(_src.video_frame_times, _snap_start))
+                # video_frame_times is absolute (includes _src.start_time), whereas
+                # _snap_start / _snap_end are 0-based.
+                _expected_frames = (bisect_left(_src.video_frame_times, _snap_end + _src.start_time)
+                                    - bisect_left(_src.video_frame_times, _snap_start + _src.start_time))
 
 
                 _audio_settings = [_SCAudioExportSettings(codec='passthru')] * len(_src.audio_tracks)
@@ -1326,6 +1342,52 @@ def make_gif(input_path, start_time, end_time, output_path):
     log(f"  SUCCESS! GIF saved to: {output_path}")
 
 
+# Native mpv ordered-chapter MKVs (mkv_oc/mkv, triggered by Edition flag
+# ordered: 1 in the file—not by Lua chapter scripts) use a virtual playback
+# timeline. smartcut.py opens the raw MKV directly, so virtual timestamps drift
+# from raw PTS whenever external chapters are skipped or chapters have gaps.
+def _match_oc_chapter(chapters, vtime, title):
+    """Find the raw MKV chapter matching an mpv ordered-chapter entry."""
+    if not chapters:
+        return None
+    if title:
+        named = [c for c in chapters if (c.get("tags") or {}).get("title") == title]
+        if named:
+            return min(named, key=lambda c: abs(float(c["start_time"]) - vtime))
+    return min(chapters, key=lambda c: abs(float(c["start_time"]) - vtime))
+
+
+def resolve_oc_timestamps(input_path, start, end, start_vtime, start_title, end_vtime, end_title):
+    """Map mpv ordered-chapter virtual timestamps to raw file timestamps."""
+    if start_vtime is None and end_vtime is None:
+        return start, end, False
+    try:
+        chapters = ffprobe_json(["-show_chapters", input_path]).get("chapters", [])
+    except Exception:
+        return start, end, False
+    if not chapters:
+        return start, end, False
+
+    applied = False
+    if start_vtime is not None:
+        ch = _match_oc_chapter(chapters, start_vtime, start_title)
+        if ch is not None:
+            off = float(ch["start_time"]) - start_vtime
+            if abs(off) > 1e-4:
+                log(f"  [oc] Start chapter '{start_title or '?'}': virtual {start_vtime:.3f}s → raw {float(ch['start_time']):.3f}s (offset {off:+.3f}s)")
+                start += off
+                applied = True
+    if end_vtime is not None:
+        ch = _match_oc_chapter(chapters, end_vtime, end_title)
+        if ch is not None:
+            off = float(ch["start_time"]) - end_vtime
+            if abs(off) > 1e-4:
+                log(f"  [oc] End chapter '{end_title or '?'}': virtual {end_vtime:.3f}s → raw {float(ch['start_time']):.3f}s (offset {off:+.3f}s)")
+                end += off
+                applied = True
+    return start, end, applied
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("input")
@@ -1337,13 +1399,31 @@ if __name__ == "__main__":
                         "Used only when CUT_MARKS = \"frames\".")
     p.add_argument("--end-frame", type=int, default=None,
                    help="mpv estimated-frame-number at mark B (0-based).")
+    p.add_argument("--oc-start-vtime", type=float, default=None,
+                   help="mpv virtual chapter start time at mark A (mkv_oc).")
+    p.add_argument("--oc-start-title", default=None)
+    p.add_argument("--oc-end-vtime", type=float, default=None,
+                   help="mpv virtual chapter start time at mark B (mkv_oc).")
+    p.add_argument("--oc-end-title", default=None)
+    p.add_argument("--start-paused", action="store_true",
+                   help="mpv was paused at mark A (skips live-playback start_frame_offset).")
+    p.add_argument("--end-paused", action="store_true",
+                   help="mpv was paused at mark B (skips live-playback end_frame_offset).")
     args = p.parse_args()
+    start_t, end_t, oc_applied = resolve_oc_timestamps(
+        args.input, args.start, args.end,
+        args.oc_start_vtime, args.oc_start_title,
+        args.oc_end_vtime, args.oc_end_title,
+    )
+    sf = None if oc_applied else args.start_frame
+    ef = None if oc_applied else args.end_frame
     if args.output.endswith(".png"):
-        pan_smash(args.input, args.start, args.end, args.output)
+        pan_smash(args.input, start_t, end_t, args.output)
     elif args.output.endswith(".gif"):
-        make_gif(args.input, args.start, args.end, args.output)
+        make_gif(args.input, start_t, end_t, args.output)
     elif args.output.endswith(".compressed.mkv"):
-        compress_cut(args.input, args.start, args.end, args.output)
+        compress_cut(args.input, start_t, end_t, args.output)
     else:
-        smart_cut(args.input, args.start, args.end, args.output,
-                  start_frame=args.start_frame, end_frame=args.end_frame)
+        smart_cut(args.input, start_t, end_t, args.output,
+                  start_frame=sf, end_frame=ef,
+                  start_paused=args.start_paused, end_paused=args.end_paused)

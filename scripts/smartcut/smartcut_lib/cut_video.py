@@ -278,6 +278,20 @@ class SubtitleCutter:
 
 
 
+def _copy_color_metadata(src_codec: VideoCodecContext | None, dst_codec: VideoCodecContext) -> None:
+    """Preserve VUI color tags on re-encoded segments so mid-stream cuts stay consistent."""
+    if src_codec is None:
+        return
+    if src_codec.colorspace != 2:
+        dst_codec.colorspace = src_codec.colorspace
+    if src_codec.color_primaries != 2:
+        dst_codec.color_primaries = src_codec.color_primaries
+    if src_codec.color_trc != 2:
+        dst_codec.color_trc = src_codec.color_trc
+    if src_codec.color_range != 0:
+        dst_codec.color_range = src_codec.color_range
+
+
 @dataclass
 class VideoSettings:
     mode: VideoExportMode
@@ -325,6 +339,7 @@ class VideoCutter:
             self.enc_codec.options.update(self.encoding_options)
             self.enc_codec.time_base = self.in_time_base
             self.enc_codec.thread_type = "FRAME"
+            _copy_color_metadata(self.in_stream.codec_context, self.enc_codec)
             self.enc_last_pts = -1
         else:
             # Map codec name for decoder to encoder compatibility (AV1 case)
@@ -620,6 +635,7 @@ class VideoCutter:
             enc_codec.bit_rate_tolerance = muxing_codec.bit_rate_tolerance
         enc_codec.codec_tag = muxing_codec.codec_tag
         enc_codec.thread_type = "FRAME"
+        _copy_color_metadata(self.in_stream.codec_context, enc_codec)
         self.enc_last_pts = -1
         self.enc_codec = enc_codec
 

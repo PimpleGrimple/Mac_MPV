@@ -2,8 +2,7 @@ local msg = require "mp.msg"
 local options = require "mp.options"
 local utils = require "mp.utils"
 local NNEDI_WEIGHTS = mp.command_native({ "expand-path", "~~/VapourSynth/models/nnedi3/nnedi3_weights.bin" })
--- Optional VapourSynth filter (requires VapourSynth + deint-tdeintmod.vpy):
--- local TDEINTMOD_VPY = mp.command_native({ "expand-path", "~~/VapourSynth/presets/deint-tdeintmod.vpy" })
+local TDEINTMOD_VPY = mp.command_native({ "expand-path", "~~/VapourSynth/presets/tdeintmod.vpy" })
 
 -- Publishes user-data/deint (boolean): true while one of our filters runs.
 
@@ -12,12 +11,30 @@ local NNEDI_WEIGHTS = mp.command_native({ "expand-path", "~~/VapourSynth/models/
 -- Raise cthresh / swap pc_n for cleaner sources.
 local FIELDMATCH = "fieldmatch=order={o}:combmatch=full:cthresh=8:mode="
 local BWDIF      = "bwdif=mode=1:parity={o}:deint=interlaced"
--- Alternative interlacers, swap in for BWDIF:
--- local TDEINTMOD  = "vapoursynth=file={tdeintmod}:buffered-frames=16:user-data={o}"
+-- Alternative interlacers, swap in via opts.interlacer (or deint.conf):
+local TDEINTMOD  = "vapoursynth=file={tdeintmod}:buffered-frames=16:user-data={o}"
 local NNEDI      = "nnedi=weights={weights}:nns=n32:qual=slow:field={field}:deint=interlaced"
 local ESTDIF     = "estdif=mode=field:parity={o}:deint=interlaced"
 local W3FDIF     = "w3fdif=filter=complex"
 local MCDEINT    = "yadif=mode=1:parity={o}:deint=interlaced,mcdeint=mode=medium:parity=-1"
+
+local opts = {
+    auto_scan_sd   = true,      -- scan SD (<= 576p) files automatically on load
+    auto_scan_osd  = true,      -- one-line OSD when an automatic scan finishes
+    chain          = "auto",    -- default chain: auto | telecine | bob | mix | hybrid | off
+    interlacer     = "tdeintmod",   -- bwdif | tdeintmod | nnedi | estdif | w3fdif | mcdeint
+}
+options.read_options(opts, "deint")
+
+local INTERLACERS = {
+    bwdif     = BWDIF,
+    tdeintmod = TDEINTMOD,
+    nnedi     = NNEDI,
+    estdif    = ESTDIF,
+    w3fdif    = W3FDIF,
+    mcdeint   = MCDEINT,
+}
+local DEINT = INTERLACERS[opts.interlacer] or BWDIF
 
 -- One table drives everything: filter template (f), OSD text (label) and the
 -- vf label (the id, shown as "@telecine:" in the info panel). No f = no filter.
@@ -27,11 +44,11 @@ local CHAINS = {
     -- clean 3:2 pulldown → 23.976fps
     telecine = { label = "Telecine: fieldmatch + decimate",        f = FIELDMATCH .. "pc_n,decimate" },
     -- genuine interlaced video → field rate
-    bob      = { label = "Bob: bwdif field-rate",                  f = BWDIF },
+    bob      = { label = "Bob: " .. opts.interlacer .. " field-rate", f = DEINT },
     -- telecine with bad edits/inserts → 23.976fps
-    mix      = { label = "Mix: fieldmatch + decimate + bwdif",     f = FIELDMATCH .. "pcn_ub,decimate=mixed=1," .. BWDIF },
+    mix      = { label = "Mix: fieldmatch + decimate + " .. opts.interlacer, f = FIELDMATCH .. "pcn_ub,decimate=mixed=1," .. DEINT },
     -- fieldmatch + full bob, no decimate → field-rate CFR
-    hybrid   = { label = "Hybrid: fieldmatch + bwdif field-rate",  f = FIELDMATCH .. "pcn_ub," .. BWDIF },
+    hybrid   = { label = "Hybrid: fieldmatch + " .. opts.interlacer .. " field-rate", f = FIELDMATCH .. "pcn_ub," .. DEINT },
 }
 local CYCLE = { "auto", "telecine", "bob", "mix", "hybrid", "off" }
 
@@ -41,13 +58,6 @@ local DETECT = {
     mix_telecine = "mix", mix_interlaced = "hybrid",
 }
 local ORDER = { tff = "tff", tt = "tff", tb = "tff", bff = "bff", bb = "bff", bt = "bff" }
-
-local opts = {
-    auto_scan_sd   = true,      -- scan SD (<= 576p) files automatically on load
-    auto_scan_osd  = true,      -- one-line OSD when an automatic scan finishes
-    chain          = "auto",    -- default chain: auto | telecine | bob | mix | hybrid | off
-}
-options.read_options(opts, "deint")
 
 local VSDETECT  = mp.command_native({ "expand-path", "~~/VapourSynth/bin/vsdetect" })
 local CACHE_DIR = mp.command_native({ "expand-path", "~~/cache/scripts/deint" })

@@ -5351,7 +5351,7 @@ if user_opts.key_bindings then
     end);
 
     if user_opts.persistent_progress_toggle then
-        mp.add_key_binding("b", "persistenttoggle", function()
+        mp.add_key_binding(nil, "persistenttoggle", function()
             if user_opts.persistent_progress_toggle then
                 state.persistent_progresstoggle = not state.persistent_progresstoggle
                 tick()

@@ -15,6 +15,8 @@ local utils = require("mp.utils")
 
 local SCRIPT_DIR  = debug.getinfo(1, "S").source:match("@?(.*/)") or "./"
 local SMARTCUT_PY = SCRIPT_DIR .. "smartcut.py"
+local CACHE_DIR   = SCRIPT_DIR .. "../../cache/scripts/"
+local DEBUG_LOG   = CACHE_DIR .. "smartcut_debug.log"
 
 local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
@@ -69,7 +71,77 @@ end
 
 local mark_a       = nil
 local mark_a_frame = nil
+local mark_a_info  = nil
 local current_mode = "smartcut"
+
+local function snapshot_mpv_state()
+    local vf = mp.get_property("vf") or ""
+    if #vf > 80 then vf = vf:sub(1, 77) .. "..." end
+    local ch = mp.get_property_number("chapter")
+    local ch_vstart, ch_title
+    if ch ~= nil then
+        local cl = mp.get_property_native("chapter-list")
+        local entry = cl and cl[ch + 1]
+        if entry then
+            ch_vstart = entry.time
+            ch_title = entry.title
+        end
+    end
+    return {
+        ts          = os.date("%Y-%m-%d %H:%M:%S"),
+        file_format = mp.get_property("file-format"),
+        time_pos    = mp.get_property_number("time-pos"),
+        playback_t  = mp.get_property_number("playback-time"),
+        vpts        = mp.get_property_number("estimated-vpts"),
+        efn         = mp.get_property_number("estimated-frame-number"),
+        cfps        = mp.get_property_number("container-fps"),
+        vfps        = mp.get_property_number("estimated-vf-fps"),
+        paused      = mp.get_property_bool("pause"),
+        audio_delay = mp.get_property_number("audio-delay"),
+        video_sync  = mp.get_property("video-sync"),
+        chapter     = ch,
+        ch_vstart   = ch_vstart,
+        ch_title    = ch_title,
+        edition     = mp.get_property_number("edition"),
+        vf          = vf,
+    }
+end
+
+local function format_snapshot(label, s)
+    if not s then return label .. ": <none>" end
+    local function fmt(v, spec)
+        if v == nil then return "nil" end
+        return spec and string.format(spec, v) or tostring(v)
+    end
+    return string.format(
+        "  %s [%s] fmt=%s time-pos=%s playback-time=%s vpts=%s efn=%s fps=%s/%s paused=%s a-delay=%s vsync=%s ch=%s(%s@%s) ed=%s vf=%s",
+        label, s.ts, fmt(s.file_format),
+        fmt(s.time_pos, "%.6f"), fmt(s.playback_t, "%.6f"), fmt(s.vpts, "%.6f"),
+        fmt(s.efn), fmt(s.cfps, "%.3f"), fmt(s.vfps, "%.3f"),
+        fmt(s.paused), fmt(s.audio_delay, "%.3f"), fmt(s.video_sync),
+        fmt(s.chapter), fmt(s.ch_title), fmt(s.ch_vstart, "%.6f"),
+        fmt(s.edition), fmt(s.vf)
+    )
+end
+
+local function append_debug_log(lines)
+    os.execute("mkdir -p " .. shell_quote(CACHE_DIR))
+    -- Rotate if > 2 MB so the log stays bounded.
+    local rf = io.open(DEBUG_LOG, "r")
+    if rf then
+        local sz = rf:seek("end")
+        rf:close()
+        if sz and sz > 2 * 1024 * 1024 then
+            os.rename(DEBUG_LOG, DEBUG_LOG .. ".1")
+        end
+    end
+    local f = io.open(DEBUG_LOG, "a")
+    if not f then return end
+    for _, line in ipairs(lines) do
+        f:write(line, "\n")
+    end
+    f:close()
+end
 
 local MODES = { "smartcut", "compress", "pansmash", "gif" }
 local MODE_NAMES = { smartcut = "Smart Cut", compress = "Compress", pansmash = "Pan Smash", gif = "GIF" }
@@ -109,9 +181,9 @@ local function launch_detached(args, log_path, label)
     end
     local cmd = 'DYLD_LIBRARY_PATH="' .. dyld_extra .. ':${DYLD_LIBRARY_PATH}" '
              .. 'PYTHONPYCACHEPREFIX=' .. shell_quote(cache_dir) .. ' '
-             .. 'PATH="' .. TOOL_PATH .. '" nohup '
-                .. table.concat(parts, " ")
-                .. " > " .. shell_quote(log_path) .. " 2>&1 &"
+             .. 'PATH="' .. TOOL_PATH .. '" nohup sh -c '
+             .. shell_quote(table.concat(parts, " ") .. " 2>&1 | tee -a " .. shell_quote(DEBUG_LOG) .. " > " .. shell_quote(log_path))
+             .. " >/dev/null 2>&1 &"
     os.execute(cmd)
 
     -- Tail the log file for live console output while mpv is open.
@@ -171,17 +243,13 @@ local function derive_name(input)
     return sanitize_filename(base)
 end
 
---- Estimate the current frame number for OSD display only.
---- Never fall back to display-fps (which is monitor refresh rate, e.g. 60/120Hz).
+--- Return mpv's estimated-frame-number when valid, or nil so smartcut.py
+--- doesn't log a spurious frame-mode warning from a synthesized time*fps guess.
 local function current_frame()
     local n = mp.get_property_number("estimated-frame-number")
     if n and n > 0 then return n end
     local pos = mp.get_property_number("time-pos") or 0
-    local fps = mp.get_property_number("container-fps")
-              or mp.get_property_number("estimated-vf-fps")
-    if fps and fps > 0 and fps < 200 then
-        return math.floor(pos * fps)
-    end
+    if n == 0 and pos <= 0.1 then return 0 end
     return nil
 end
 
@@ -192,6 +260,7 @@ local function handle_cut_cycle()
     if not mark_a then
         mark_a = t
         mark_a_frame = current_frame()
+        mark_a_info = snapshot_mpv_state()
         local frame_info = (mark_a_frame and mark_a_frame > 0) and (" (frame " .. tostring(mark_a_frame) .. ")") or ""
         mp.osd_message("Mark A: " .. format_time(mark_a) .. frame_info)
         return
@@ -199,8 +268,10 @@ local function handle_cut_cycle()
 
     local start_t, end_t = mark_a, t
     local sf, ef = mark_a_frame, current_frame()
+    local a_info, b_info = mark_a_info, snapshot_mpv_state()
     mark_a = nil
     mark_a_frame = nil
+    mark_a_info = nil
 
     if start_t >= end_t then
         mp.osd_message("Error: Mark A must precede Mark B.")
@@ -236,6 +307,17 @@ local function handle_cut_cycle()
     mp.osd_message(label .. " started")
     mp.msg.info("[smartcut] === Mode: " .. label .. " → " .. out_file .. "===")
 
+    append_debug_log({
+        "",
+        "================================================================",
+        string.format("[%s] Mode=%s  Input=%s", os.date("%Y-%m-%d %H:%M:%S"), label, input),
+        string.format("  Output=%s", out_file),
+        format_snapshot("Mark A", a_info),
+        format_snapshot("Mark B", b_info),
+        string.format("  Passed: start_t=%.6f end_t=%.6f sf=%s ef=%s",
+            start_t, end_t, tostring(sf), tostring(ef)),
+    })
+
     -- Pass exact timestamps (start_t, end_t) with millisecond accuracy.
     -- Also pass frame numbers when available: smartcut.py prefers --frames mode
     -- (unambiguous integer indices) over floating-point timestamp snapping.
@@ -246,6 +328,38 @@ local function handle_cut_cycle()
         py_args[#py_args + 1] = tostring(sf)
         py_args[#py_args + 1] = "--end-frame"
         py_args[#py_args + 1] = tostring(ef)
+    end
+    if a_info and a_info.paused then
+        py_args[#py_args + 1] = "--start-paused"
+    end
+    if b_info and b_info.paused then
+        py_args[#py_args + 1] = "--end-paused"
+    end
+    -- Native mpv ordered-chapter MKVs (file-format = mkv_oc/mkv, e.g. anime with
+    -- Edition flag ordered: 1) play on a virtual timeline stitched from chapter
+    -- start/end ranges, so time-pos drifts from the raw file's PTS whenever
+    -- chapters are skipped (e.g. missing external OP) or have gaps between them.
+    -- Pass each mark's virtual chapter start/title so smartcut.py can map it
+    -- back to raw container timestamps.
+    local is_oc = (a_info and a_info.file_format and a_info.file_format:match("^mkv_oc"))
+               or (b_info and b_info.file_format and b_info.file_format:match("^mkv_oc"))
+    if is_oc then
+        if a_info and a_info.ch_vstart ~= nil then
+            py_args[#py_args + 1] = "--oc-start-vtime"
+            py_args[#py_args + 1] = string.format("%.6f", a_info.ch_vstart)
+            if a_info.ch_title then
+                py_args[#py_args + 1] = "--oc-start-title"
+                py_args[#py_args + 1] = a_info.ch_title
+            end
+        end
+        if b_info and b_info.ch_vstart ~= nil then
+            py_args[#py_args + 1] = "--oc-end-vtime"
+            py_args[#py_args + 1] = string.format("%.6f", b_info.ch_vstart)
+            if b_info.ch_title then
+                py_args[#py_args + 1] = "--oc-end-title"
+                py_args[#py_args + 1] = b_info.ch_title
+            end
+        end
     end
 
     launch_detached(py_args, log_file, label)

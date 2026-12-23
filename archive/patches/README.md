@@ -6,7 +6,6 @@ patch that no longer fits a revision is reported and skipped, never fatal.
 
 | File | Applied to | Switch |
 |---|---|---|
-| `libplacebo/lp-0001-itm-desaturation.patch` | colorspace.c (SDR->HDR inverse tone mapping) | `PATCH_ITM` / `--no-itm-patch` |
 | `libplacebo/lp-0002-metal-gpu-timer.patch` | Metal GPU timers (gpu.h, gpu.cc, gpu_pass.cc) | `ENABLE_METAL` |
 | `libplacebo/lp-0003-python314-utils-gen.patch` | vulkan/utils_gen.py, Python 3.14+ | always (if file exists) |
 | `mpv/mpv-0001-coreaudio-channel-map.patch` | audio/out/ao_coreaudio.c (upstream fix for macOS 15+ / 27) | `ENABLE_METAL` |

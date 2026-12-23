@@ -34,6 +34,8 @@ VapourSynth/bin/*
 # Archives and custom builds
 archive/deprecated/*
 !archive/deprecated/native_res.lua
+!archive/deprecated/opts_picker.lua
+!archive/deprecated/frc/
 archive/depricated/
 archive/index/
 custom-build-*/

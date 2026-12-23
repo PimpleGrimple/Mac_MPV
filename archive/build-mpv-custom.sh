@@ -30,7 +30,6 @@ esac
 # ==============================================================================
 
 # Custom Features requested:
-PATCH_ITM=true            # Apply SDR->HDR inverse-tone-mapping chroma patch to libplacebo
 ENABLE_BLURAY=true        # Blu-ray disc & directory playback (libbluray)
 ENABLE_DVD=true           # DVD navigation & playback (libdvdnav + libdvdread)
 ENABLE_VAPOURSYNTH="auto" # VapourSynth bridge (mpv --vf=vapoursynth); "auto" = on when headers found
@@ -47,8 +46,9 @@ ENABLE_LUA=true           # Lua scripting for mpv user scripts
 # rejects with "syntax error near 'continue'"). Homebrew's `lua` formula is
 # 5.4/5.5, which mpv rejects, so LuaJIT is the only packaged choice.
 LUA_FLAVOR="luajit"
-ENABLE_LCMS2=true         # Color management (LittleCMS 2)
-ENABLE_LIBARCHIVE=true    # Archive / compressed file reading (.zip, etc.)
+ENABLE_LCMS2=false         # Color management (LittleCMS 2)
+ENABLE_FONTCONFIG=true    # Fontconfig font discovery/matching for libass
+ENABLE_LIBARCHIVE=false    # Archive / compressed file reading (.zip, etc.)
 ENABLE_UCHARDET=true      # Subtitle charset auto-detection
 ENABLE_ZIMG=true          # High-quality zimg software scaler
 BUILD_CPLAYER=true        # mpv command-line binary
@@ -72,6 +72,7 @@ MPV_MODE="dev"            # stable (v0.42.0) or dev (master)
 LIBPLACEBO_DEV=true       # Build libplacebo from master HEAD
 MPV_CUSTOM_REF=""         # Optional custom mpv git ref (e.g. "v0.42.0", "master", or commit)
 LIBPLACEBO_CUSTOM_REF=""  # Optional custom libplacebo git ref (e.g. "v7.360.1", "master")
+LIBASS_REF="0.17.5"       # libass is built locally so Fontconfig can be enabled deterministically
 
 # Build environment & performance:
 SKIP_BREW=false           # Set to true to skip automatic 'brew install' check
@@ -132,9 +133,10 @@ OPTIONAL EXTRAS (Off by default, pass flag to turn on):
   --caca                    Enable libcaca ASCII video output
   --sixel                   Enable Sixel terminal graphics output
   --demos                   Build libplacebo demo programs
+  --fontconfig              Enable fontconfig font discovery (default: on)
+  --no-fontconfig           Disable fontconfig (falls back to CoreText/macOS-native)
   --metal                   Enable native Apple Metal GPU backend (libplacebo Metal branch)
   --no-metal                Disable native Apple Metal GPU backend
-  --no-itm-patch            Do not patch libplacebo for SDR->HDR inverse tone mapping
 
 BUILD SETTINGS:
   --skip-brew               Skip automatic Homebrew dependency check
@@ -236,8 +238,10 @@ while [[ $# -gt 0 ]]; do
             ENABLE_METAL=true ;;
         --no-metal)
             ENABLE_METAL=false ;;
-        --no-itm-patch)
-            PATCH_ITM=false ;;
+        --fontconfig)
+            ENABLE_FONTCONFIG=true ;;
+        --no-fontconfig)
+            ENABLE_FONTCONFIG=false ;;
         --skip-brew)
             SKIP_BREW=true ;;
         --no-docutils)
@@ -316,8 +320,8 @@ normalize_tristate() {  # normalize_tristate <varname>; allows auto/true/false
     esac
 }
 
-for _bool in PATCH_ITM ENABLE_BLURAY ENABLE_DVD ENABLE_VULKAN ENABLE_LUA \
-             ENABLE_LCMS2 ENABLE_LIBARCHIVE ENABLE_UCHARDET ENABLE_ZIMG \
+for _bool in ENABLE_BLURAY ENABLE_DVD ENABLE_VULKAN ENABLE_LUA \
+             ENABLE_LCMS2 ENABLE_FONTCONFIG ENABLE_LIBARCHIVE ENABLE_UCHARDET ENABLE_ZIMG \
              BUILD_CPLAYER BUILD_BUNDLE ENABLE_RUBBERBAND ENABLE_JS ENABLE_LIBMPV \
              ENABLE_CACA ENABLE_SIXEL ENABLE_DEMOS SKIP_BREW ENABLE_DOCUTILS \
              VERIFY VSS_APP_ENV VSS_LAUNCHCTL FIX_VS_TOML LIBPLACEBO_DEV \
@@ -343,7 +347,6 @@ _need_patch() {
         exit 1
     fi
 }
-if [ "$PATCH_ITM" = "true" ]; then _need_patch libplacebo/lp-0001-itm-desaturation.patch; fi
 if [ "$ENABLE_METAL" = "true" ]; then
     _need_patch libplacebo/lp-0002-metal-gpu-timer.patch
     _need_patch mpv/mpv-0001-coreaudio-channel-map.patch
@@ -650,7 +653,9 @@ verify_build() {
     # No vapoursynth assertion here: the VapourSynth section below proves it
     # twice (--vf=help and a real .vpy run), which is stronger and clearer.
     [ "$ENABLE_VULKAN" = "true" ]    && expect_feature vulkan    "Vulkan rendering"
-    [ "$ENABLE_LCMS2" = "true" ]     && expect_feature lcms2     "LittleCMS2 color management"
+    [ "$ENABLE_LCMS2" = "true" ]      && expect_feature lcms2      "LittleCMS2 color management"
+    # Fontconfig is selected while libass is built; it is not an mpv feature
+    # reported by `mpv --version`, so do not assert a nonexistent mpv token.
     [ "$ENABLE_LIBARCHIVE" = "true" ] && expect_feature libarchive "libarchive (.zip etc.)"
     [ "$ENABLE_UCHARDET" = "true" ]  && expect_feature uchardet  "uchardet subtitle charset detection"
     [ "$ENABLE_ZIMG" = "true" ]      && expect_feature zimg      "zimg scaler"
@@ -863,9 +868,6 @@ VPYEOF
     else
         verify_fail "could not read the libplacebo version"
     fi
-    if [ "$PATCH_ITM" = "true" ] && [ -n "${ITM_PATCH_STATUS:-}" ]; then
-        verify_note "ITM patch status: $ITM_PATCH_STATUS"
-    fi
 
     if [ -x "$MPV_BIN" ]; then
         out="$(otool -L "$MPV_BIN" 2>/dev/null | grep libplacebo || true)"
@@ -1003,7 +1005,6 @@ echo "==>   chosen by:   $MPV_MODE_REASON"
 echo "==> libplacebo:    $LIBPLACEBO_REF ($LP_LABEL)"
 echo "==> Deployment tgt: ${MACOSX_DEPLOYMENT_TARGET:-<toolchain default>}"
 echo "==> Configured Features:"
-echo "      ITM Patch:        $PATCH_ITM"
 echo "      Blu-ray:          $ENABLE_BLURAY"
 echo "      DVD:              $ENABLE_DVD"
 echo "      VapourSynth:      $ENABLE_VAPOURSYNTH${VAPOURSYNTH_PREFIX:+ ($VAPOURSYNTH_PREFIX)}"
@@ -1016,6 +1017,7 @@ fi
 echo "      Vulkan:           $ENABLE_VULKAN"
 echo "      Lua:              $LUA_FLAVOR"
 echo "      LCMS2:            $ENABLE_LCMS2"
+echo "      Fontconfig:       $ENABLE_FONTCONFIG"
 echo "      libarchive:       $ENABLE_LIBARCHIVE"
 echo "      uchardet:         $ENABLE_UCHARDET"
 echo "      zimg:             $ENABLE_ZIMG"
@@ -1061,6 +1063,9 @@ if ! [ "$SKIP_BREW" != "true" ]; then
     fi
     if [ "$ENABLE_LCMS2" = "true" ]; then
         BREW_DEPS+=(little-cms2)
+    fi
+    if [ "$ENABLE_FONTCONFIG" = "true" ]; then
+        BREW_DEPS+=(fontconfig)
     fi
     if [ "$ENABLE_LIBARCHIVE" = "true" ]; then
         BREW_DEPS+=(libarchive)
@@ -1122,6 +1127,7 @@ PKG_CONFIG_DIRS=(
     "${BREW_PREFIX}/opt/libarchive/lib/pkgconfig"
     "${BREW_PREFIX}/opt/jpeg-turbo/lib/pkgconfig"
     "${BREW_PREFIX}/opt/little-cms2/lib/pkgconfig"
+    "${BREW_PREFIX}/opt/fontconfig/lib/pkgconfig"
     "${BREW_PREFIX}/opt/vapoursynth/lib/pkgconfig"
     "${BREW_PREFIX}/opt/libdvdnav/lib/pkgconfig"
     "${BREW_PREFIX}/opt/libdvdread/lib/pkgconfig"
@@ -1144,7 +1150,6 @@ export PKG_CONFIG_PATH="$(IFS=:; printf '%s' "${EXISTING_PKG_DIRS[*]}")${PKG_CON
 
 # Custom VapourSynth bundle: mpv (master) only needs VapourSynth's headers at build time
 # (VSScript is dlopen'ed at runtime). Generate a vapoursynth.pc pointing at your headers.
-ITM_PATCH_STATUS="skipped"
 if [ "$ENABLE_VAPOURSYNTH" = "true" ]; then
     if [ -z "$VS_HEADER" ]; then
         echo "!!! VapourSynth is enabled but no VapourSynth4.h was found."
@@ -1353,34 +1358,42 @@ LUAPC
 fi
 
 # ==============================================================================
-# 1. Build libplacebo
+# 1. Build libass
+# ==============================================================================
+# mpv consumes libass as an external dependency. Homebrew's macOS bottle uses
+# CoreText only, so merely installing Fontconfig cannot make mpv expose the
+# Fontconfig provider. Build libass into our prefix first; that prefix heads
+# PKG_CONFIG_PATH, so mpv will link this copy rather than Homebrew's bottle.
+echo ""
+echo "==> [1/3] Cloning and configuring libass (${LIBASS_REF})..."
+clone_ref https://github.com/libass/libass.git libass "$LIBASS_REF"
+cd libass
+LIBASS_COMMIT="$(git rev-parse HEAD)"
+echo "    libass commit: $LIBASS_COMMIT"
+
+if [ "$ENABLE_FONTCONFIG" = "true" ]; then
+    LIBASS_FONTCONFIG=enabled
+else
+    LIBASS_FONTCONFIG=disabled
+fi
+meson setup build \
+    --prefix="$PREFIX" \
+    --buildtype="$BUILD_TYPE" \
+    "-Dfontconfig=${LIBASS_FONTCONFIG}" \
+    -Dcoretext=enabled
+ninja ${JOBS:+-j "$JOBS"} -C build
+ninja -C build install
+cd "$ROOT"
+
+# ==============================================================================
+# 2. Build libplacebo
 # ==============================================================================
 echo ""
-echo "==> [1/2] Cloning and configuring libplacebo (${LIBPLACEBO_REF})..."
+echo "==> [2/3] Cloning and configuring libplacebo (${LIBPLACEBO_REF})..."
 clone_ref "$LIBPLACEBO_REPO" libplacebo "$LIBPLACEBO_REF"
 cd libplacebo
 LIBPLACEBO_COMMIT="$(git rev-parse HEAD)"
 echo "    libplacebo commit: $LIBPLACEBO_COMMIT"
-
-# ITM Desaturation Patch  ->  patches/libplacebo/lp-0001-itm-desaturation.patch
-if [ "$PATCH_ITM" = "true" ]; then
-    echo "==> Applying inverse-tone-mapping desaturation patch to libplacebo"
-    ITM_PATCH_STATUS="$(apply_patch "$ROOT/libplacebo" "$PATCH_DIR/libplacebo/lp-0001-itm-desaturation.patch")"
-    case "$ITM_PATCH_STATUS" in
-        "applied cleanly")
-            echo "    ITM patch applied cleanly." ;;
-        "already applied")
-            echo "    ITM patch is already applied." ;;
-        *)
-            echo "    !! NOTE: ITM patch not applied: $ITM_PATCH_STATUS"
-            echo "    !! The built libplacebo is unpatched in that regard; the build continues."
-            echo "    !! Pin libplacebo with --libplacebo-ref=v7.360.1 if you need the patch."
-            ;;
-    esac
-else
-    echo "==> Skipping ITM patch (PATCH_ITM=false)."
-    ITM_PATCH_STATUS="disabled"
-fi
 
 # ------------------------------------------------------------------------------
 # Metal GPU timer patch: replace the zero-returning CPU-fallback timestamps with
@@ -1462,10 +1475,10 @@ ninja -C build install
 cd "$ROOT"
 
 # ==============================================================================
-# 2. Build mpv
+# 3. Build mpv
 # ==============================================================================
 echo ""
-echo "==> [2/2] Cloning and configuring mpv (${MPV_REF})..."
+echo "==> [3/3] Cloning and configuring mpv (${MPV_REF})..."
 clone_ref https://github.com/mpv-player/mpv.git mpv "$MPV_REF"
 cd mpv
 MPV_COMMIT="$(git rev-parse HEAD)"
@@ -1764,9 +1777,6 @@ echo "==> Configuration:    ${BUILD_LABEL}"
 echo "==> libplacebo ref:   ${LIBPLACEBO_COMMIT}"
 echo "==> mpv ref:          ${MPV_COMMIT}"
 echo "==> Verification:     ${VERIFY_STATUS}"
-if [ "$PATCH_ITM" = "true" ]; then
-    echo "==> ITM patch:        ${ITM_PATCH_STATUS}"
-fi
 if [ "$ENABLE_METAL" = "true" ]; then
     echo "==> CoreAudio fix:    ${COREAUDIO_PATCH_STATUS}"
 fi

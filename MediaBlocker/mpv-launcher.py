@@ -405,9 +405,16 @@ def mpv_ytdl_args(ytdlp_path=None, ref="", ua=""):
     # Force yt-dlp to inspect the URL first so selected format selectors work.
     args.append("--script-opt=ytdl_hook-try_ytdl_first=yes")
 
-    # mpv's ytdl_hook forwards --referrer/--user-agent itself. Add only Origin
-    # here (a UA with commas would be split by raw-options).
+    # mpv's ytdl_hook does NOT forward --referrer/--user-agent to yt-dlp, so
+    # CDNs that require a Referer answered 403, the hook failed silently and
+    # mpv opened the raw master playlist at its highest bitrate. Give yt-dlp
+    # the same headers the download path (_ytdlp_command) gives it.
+    # _quote_ytdl_value quotes values containing commas/spaces.
     raw_args = list(YTDLP_STREAM_ARGS)
+    if ref:
+        raw_args.append(f"--referer={ref}")
+    if ua:
+        raw_args.append(f"--user-agent={ua}")
     origin = origin_of(ref)
     if origin:
         raw_args.append(f"--add-headers=Origin: {origin}")
