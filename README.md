@@ -28,7 +28,7 @@ brew install yt-dlp ffmpeg deno alass subliminal mkvtoolnix
 | `ffmpeg` | ReplayGain, SmartCut, AutoSubSync, Remux | Loudness scanning, GOP trimming, subtitle sync, remuxing |
 | `deno` | yt-dlp | Fast JavaScript engine for YouTube extraction challenges |
 | `alass` | AutoSubSync (`scripts/autosubsync/`) | Voice-activity subtitle synchronization |
-| `subliminal` | Subtitles (`scripts/subtitles.lua`) | Subtitle searching & download |
+| `subliminal` | Subtitles (`scripts/subtitles/`) | Subtitle searching & download |
 | `mkvtoolnix` | Chapter Maker (`scripts/chapter_maker.lua`) | Chapter embedding and MKV metadata editing |
 
 ### Python Environments
@@ -190,13 +190,16 @@ EOF
 * **auto_brightness (`scripts/auto_brightness/`)**:
   - Automatically adjusts display backlight and `target-peak` for SDR, inverse tone mapping, and HDR on Liquid Retina / XDR displays (`main.lua`).
   - **CABC (Content-Adaptive Backlight Control) `[WIP]`**: Dynamic per-scene backlight dimming paired with reciprocal `OUTPUT`-stage shader gain compensation (`cabc.lua`, `cabc_gain.hook`, `hdr_analyse.py`) via pre-analyzed HDR curves or live Dolby Vision / HDR10+ metadata.
-  - `Alt+b`: Toggle CABC HUD | `Ctrl+g`: Toggle gain compensation | `Alt+l`: Toggle live mode | `Alt+x`: Export/analyze HDR curve.
+  - `Alt+b`: Toggle CABC HUD | `Ctrl+g`: Toggle gain compensation | `Alt+h` / `Alt+H`: Toggle highlights | `Alt+x` / `Alt+X`: Export HDR metadata.
 * **lut.lua**: Switch `.cube` / `.3dl` color grading LUTs in `~/.config/mpv/luts/` (`e` / `E`).
 * **battery.lua**: Monitors power state via `pmset` and toggles between high-power shaders and efficient battery profiles (`B`).
 * **replaygain.lua**: EBU R128 loudness normalization scanning via `ffmpeg` to `-14 LUFS`.
   - `meta+s`: Scan current file | `meta+i`: Show stats | `meta+up`/`meta+down`: ±0.1 dB | `meta+b`: Hardbake tags | `meta+r`: Reset.
-* **subtitles.lua**: Online subtitle search via Subliminal; synchronized karaoke lyrics via Musixmatch & LRCLIB.
+* **subtitles (`scripts/subtitles/`)**: Modular subtitle & lyrics suite (`main.lua`, `subliminal.lua`, `youtube.lua`, `lyrics.lua`) with Subliminal search, YouTube auto-captioning, and synchronized karaoke lyrics via Musixmatch & LRCLIB.
   - `q`: Smart download primary subtitles | `Q`: Manual search.
+* **normalize_font.lua**: Normalizes ASS/SSA subtitle font family names to avoid missing/broken font fallbacks.
+* **frc (`archive/deprecated/frc/`)**: Lightweight Apple Silicon FRC (`enableDither`) controller (`frc-ctl` + `main.lua`, configured via `script-opts/frc.conf`) paired to mpv's `dither` option so mpv handles temporal dithering without double-dithering.
+  - `script-message frc-toggle` / `frc-enable` / `frc-disable` / `frc-status` (commented template in `input.conf`).
 * **smart_subs.lua**:
   - Automatically selects the best subtitle track matching `slang` based on priority keywords (`dialogue`, `full`, `complete`) and filters out unwanted tracks (`signs`, `songs`, `commentary`).
 * **autosubsync**: Voice-activity subtitle synchronization against audio track via `alass` (`n`).
