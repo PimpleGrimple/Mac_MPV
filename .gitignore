@@ -1,0 +1,44 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+
+# Sockets and temp files
+*.sock
+mpv-socket
+cache/
+*.log
+/tmp/
+
+# VapourSynth (track scripts, binaries, presets, dylibs, pip plugins, and online setup.sh;
+# ignore models, Python venv, and symlinks recreated by setup.sh)
+VapourSynth/models/
+VapourSynth/venv/
+VapourSynth/plugins/models
+VapourSynth/plugins/libvulkan.1.4.341.dylib
+
+# IDE & Editor
+.vscode/
+
+# Archives and custom builds (only track build-mpv-custom.sh and patches/)
+archive/*
+!archive/build-mpv-custom.sh
+!archive/patches/
+custom-build-*/
+
+# Local macOS aliases and symlinks
+/screenshot
+/ytdlp config
+/MPV
