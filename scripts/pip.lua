@@ -328,9 +328,17 @@ end
 mp.register_script_message("toggle-pip", function()
     if is_pip then
         exit_pip()
+    elseif mp.get_property_native("fullscreen") and mp.get_property_native("user-data/native-res") then
+        -- restore the display mode first; native_res.lua replies when done
+        mp.commandv("script-message-to", "native_res", "native-res-release",
+                    mp.get_script_name(), "pip-mode-ready")
     else
         enter_pip()
     end
+end)
+
+mp.register_script_message("pip-mode-ready", function()
+    if not is_pip then enter_pip() end
 end)
 
 -- ===== Observers =========================================================

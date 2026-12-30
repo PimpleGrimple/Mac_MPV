@@ -22,22 +22,18 @@ cache/
 *.log
 /tmp/
 
-# VapourSynth local environment directory (ignore contents, keep vsdetect tracked)
-VapourSynth/*
-!VapourSynth/bin/
-VapourSynth/bin/*
-!VapourSynth/bin/vsdetect
+# VapourSynth (track scripts, binaries, presets, dylibs, pip plugins, symlinks, and online setup.sh;
+# ignore models and Python venv)
+VapourSynth/models/
+VapourSynth/venv/
 
 # IDE & Editor
 .vscode/
 
-# Archives and custom builds
-archive/deprecated/*
-!archive/deprecated/native_res.lua
-!archive/deprecated/opts_picker.lua
-!archive/deprecated/frc/
-archive/depricated/
-archive/index/
+# Archives and custom builds (only track build-mpv-custom.sh and patches/)
+archive/*
+!archive/build-mpv-custom.sh
+!archive/patches/
 custom-build-*/
 
 # Local macOS aliases and symlinks

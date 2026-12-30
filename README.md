@@ -17,19 +17,27 @@
 
 ## 1. System Dependencies
 
-### Homebrew Packages
+### Homebrew & Packages
+If Homebrew is not installed yet, install it first (this also installs Xcode Command Line Tools):
 ```bash
-brew install yt-dlp ffmpeg deno alass subliminal mkvtoolnix
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /usr/local/bin/brew shellenv)"
+```
+
+Then install the required CLI packages:
+```bash
+brew install yt-dlp ffmpeg deno alass subliminal mkvtoolnix displayplacer
 ```
 
 | Package | Required By | Purpose |
 | :--- | :--- | :--- |
 | `yt-dlp` | ModernX, SelectFormat, Cookie Cache, Launcher | Media stream extraction & format selection |
-| `ffmpeg` | ReplayGain, SmartCut, AutoSubSync, Remux | Loudness scanning, GOP trimming, subtitle sync, remuxing |
+| `ffmpeg` | ReplayGain, SmartCut, AutoSubSync, Remux, VapourSynth | Loudness scanning, GOP trimming, subtitle sync, remuxing, video processing |
 | `deno` | yt-dlp | Fast JavaScript engine for YouTube extraction challenges |
 | `alass` | AutoSubSync (`scripts/autosubsync/`) | Voice-activity subtitle synchronization |
 | `subliminal` | Subtitles (`scripts/subtitles/`) | Subtitle searching & download |
-| `mkvtoolnix` | Chapter Maker (`scripts/chapter_maker.lua`) | Chapter embedding and MKV metadata editing |
+| `mkvtoolnix` | Chapter Maker (`scripts/chapter_maker.lua`), VapourSynth (`vsprocess`) | Chapter embedding, MKV metadata editing, and VFR timecodes |
+| `displayplacer` | Native Resolution (`scripts/native_res.lua`) | Switches macOS display mode to native HiDPI during focused fullscreen |
 
 ### Python Environments
 * **SmartCut**:
@@ -37,14 +45,27 @@ brew install yt-dlp ffmpeg deno alass subliminal mkvtoolnix
   python3 -m venv ~/.local/pipx/venvs/smartcut
   ~/.local/pipx/venvs/smartcut/bin/pip install av bitstring numpy pillow tqdm
   ```
+* **VapourSynth** (Apple Silicon / Python 3.11+): Installed automatically via `~/.config/mpv/VapourSynth/setup.sh` (creates `~/.config/mpv/VapourSynth/venv` and installs verified packages from PyPI).
 
 ---
 
 ## 2. Installation & Setup
 
 1. **Clone the Configuration**:
+   - **Full setup (mpv + VapourSynth, default):**
+     ```bash
+     git clone https://github.com/PimpleGrimple/Mac_MPV.git ~/.config/mpv
+     ```
+   - **mpv only (no VapourSynth binaries):**
+     ```bash
+     git clone -b mpv --single-branch https://github.com/PimpleGrimple/Mac_MPV.git ~/.config/mpv
+     ```
+   - **VapourSynth only:**
+     ```bash
+     git clone -b vs --single-branch https://github.com/PimpleGrimple/Mac_MPV.git ~/.config/mpv/VapourSynth
+     ```
+   Then make the launcher executable:
    ```bash
-   git clone https://github.com/PimpleGrimple/Mac_MPV.git ~/.config/mpv
    chmod +x ~/.config/mpv/MediaBlocker/mpv-launcher.py
    ```
 
@@ -99,7 +120,24 @@ brew install yt-dlp ffmpeg deno alass subliminal mkvtoolnix
    EOF
    ```
 
-6. **Set Up macOS Quick Action / Keybind**:
+6. **Install VapourSynth (Integrated Video Processing & Cadence Detection)**:
+   Run the online installer (Apple Silicon / Python 3.11+ required):
+   ```bash
+   chmod +x ~/.config/mpv/VapourSynth/setup.sh
+   ~/.config/mpv/VapourSynth/setup.sh
+   source ~/.zshrc
+   ```
+   This script:
+   - Creates `~/.config/mpv/VapourSynth/venv` and installs the pinned VapourSynth packages from PyPI (no bundled wheels in git).
+   - Downloads and verifies the essential `nnedi3_weights.bin` weights (~13 MB) and configures `/usr/local/share/nnedi3/nnedi3_weights.bin`.
+   - Wires the venv back to the backed-up core dylibs (`lib/libvapoursynth.4.dylib`, `lib/libvapoursynthfilters.dylib`, `lib/libvsscript.dylib`) and pip plugins (`plugins/pip/`), sets up `plugins/models` and `libvulkan`, patches `MoltenVK_icd.json`, and appends the environment variables/aliases to `~/.zshrc`.
+   - Runs `vstest` to verify the installation.
+
+   > [!NOTE]
+   > Heavy optional ONNX AI models (~1.3 GB: ArtCNN, RealESRGAN, CUGAN, DPIR, SCUNet, RIFE) are excluded from the repository. See [`VapourSynth/README.md`](VapourSynth/README.md) for full tool docs and optional model placement.
+   > For live `--vf=vapoursynth` playback inside `mpv.app`, use an mpv build with VapourSynth support (see `archive/build-mpv-custom.sh`).
+
+7. **Set Up macOS Quick Action / Keybind**:
    Create the Automator Quick Action(s) as documented in [Section 3](#3-mpv-launcher-mpv-launcherpy--system-integration) and assign hotkeys in **System Settings** → **Keyboard** → **Keyboard Shortcuts...** → **Services** → **General**.
 
 ---
@@ -139,7 +177,7 @@ Folders containing `VIDEO_TS` or `BDMV` are automatically mounted via `--dvd-dev
 
 ## 4. Browser Extension & Native Messaging
 
-* **Media Blocker (`MediaBlocker/`)**: Unpacked Manifest V3 extension in `~/.config/mpv/MediaBlocker/` (merges stream detection and Play in MPV into one extension).
+* **Media Blocker (`MediaBlocker/`)**: Unpacked Manifest V3 extension in `~/.config/mpv/MediaBlocker/` (merges Stream Detector and Play in MPV into one extension).
   - Intercepts stream requests (`.m3u8`, `.mpd`, `.mp4`) before web players load. Provides quality/bitrate selection, codec inspection (AV1, HEVC, VP9, H.264), direct stream playback, and `#MBSTREAM` payload copying.
   - Adds a one-click **Play in MPV** button on YouTube, context menu options, and toolbar popup (`Alt+M` popup menu, `Alt+P` play active tab).
 
@@ -171,8 +209,12 @@ EOF
 
 ## 5. Scripts & Automation Suite
 
+* **VapourSynth (`VapourSynth/`)**:
+  - Integrated Apple Silicon VapourSynth environment for cadence detection, deinterlacing, restoration, HDR analysis (`hdr_analyse.py`), and offline processing.
+  - CLI tools: `vsprocess` (restoration/deinterlace pipeline), `vsdetect` (cadence & media scanner), `vstest` (diagnostic suite), `vspreview` (interactive script previewer).
+  - Setup & docs: run `~/.config/mpv/VapourSynth/setup.sh`; see [`VapourSynth/README.md`](VapourSynth/README.md) for full documentation. Legacy packaging scripts are archived in `archive/vapoursynth/`.
 * **deint.lua**:
-  - Bound to `D` (cycle deinterlace chain: auto, telecine, bob, mix, hybrid, off) and `Ctrl+d` (rescan cadence). Runs cadence analysis via `vsdetect` to detect progressive/interlaced video, 3:2 pulldown, and field order.
+  - Bound to `D` (cycle deinterlace chain: auto, telecine, bob, mix, hybrid, off) and `Ctrl+d` (rescan cadence). Runs cadence analysis via `VapourSynth/bin/vsdetect` and uses `VapourSynth/models/nnedi3/nnedi3_weights.bin` and `VapourSynth/presets/tdeintmod.vpy`.
   - Automatically applies the best mpv filters and chains to deinterlace.
 * **smartcut**:
   - Frame-accurate lossless cutter. Re-encodes only GOP-boundary edges with CRF 10 and stream-copies intermediate frames.
@@ -196,12 +238,13 @@ EOF
 * **replaygain.lua**: EBU R128 loudness normalization scanning via `ffmpeg` to `-14 LUFS`.
   - `meta+s`: Scan current file | `meta+i`: Show stats | `meta+up`/`meta+down`: ±0.1 dB | `meta+b`: Hardbake tags | `meta+r`: Reset.
 * **subtitles (`scripts/subtitles/`)**: Modular subtitle & lyrics suite (`main.lua`, `subliminal.lua`, `youtube.lua`, `lyrics.lua`) with Subliminal search, YouTube auto-captioning, and synchronized karaoke lyrics via Musixmatch & LRCLIB.
-  - `q`: Smart download primary subtitles | `Q`: Manual search.
+  - On `s` (`input.conf`): `s` visibility, `Alt+s` / `Alt+S` next / previous track, `Ctrl+s` search online, `Ctrl+S` type the search, `S` pick from results, `Ctrl+Alt+s` type then pick. auto_skip toggle is `Alt+k`.
 * **normalize_font.lua**: Normalizes ASS/SSA subtitle font family names to avoid missing/broken font fallbacks.
-* **frc (`archive/deprecated/frc/`)**: Lightweight Apple Silicon FRC (`enableDither`) controller (`frc-ctl` + `main.lua`, configured via `script-opts/frc.conf`) paired to mpv's `dither` option so mpv handles temporal dithering without double-dithering.
+* **native_res.lua**: Switches macOS display scaling to native HiDPI (via `displayplacer`) while mpv is in native fullscreen and focused, eliminating the final downscale so 2× upscalers match panel pixels directly.
+* **frc (`scripts/frc/`)**: Lightweight Apple Silicon FRC (`enableDither`) controller (`frc-ctl` + `main.lua`, configured via `script-opts/frc.conf`) paired to mpv's `dither` option so mpv handles temporal dithering without double-dithering.
   - `script-message frc-toggle` / `frc-enable` / `frc-disable` / `frc-status` (commented template in `input.conf`).
-* **smart_subs.lua**:
-  - Automatically selects the best subtitle track matching `slang` based on priority keywords (`dialogue`, `full`, `complete`) and filters out unwanted tracks (`signs`, `songs`, `commentary`).
+* **Track selection** (`scripts/subtitles/selection.lua`, options in `subtitles.conf`): picks the embedded/external track matching `slang` and the audio language (full dialogue for foreign audio, signs/forced otherwise). Inactive unless `slang` is set.
+  - Downloads use the same language (first `slang` entry, else English). Offline tests: `zsh archive/test_subtitles.sh`.
 * **autosubsync**: Voice-activity subtitle synchronization against audio track via `alass` (`n`).
 * **sub_pause.lua**: Auto-pause at start of subtitle (`"`), auto-pause at end of subtitle (`'`), jump to next subtitle line (`;`), replay line (`l`).
 * **sub_skip.lua**: Auto-skip or speed-up gaps between subtitle lines (`\` toggle, `|` switch speed/seek mode).
@@ -239,8 +282,7 @@ EOF
 - **SelectFormat**: [koonix/mpv-selectformat](https://github.com/koonix/mpv-selectformat)
 - **Subliminal**: [Diaoul/subliminal](https://github.com/Diaoul/subliminal)
 - **Subskip & Subpause**: [Ben-Kerman/mpv-sub-scripts](https://github.com/Ben-Kerman/mpv-sub-scripts)
-- **libplacebo Patch Reference**: [haasn/libplacebo#378](https://github.com/haasn/libplacebo/issues/378)
-- **CoreAudio Patch Reference**: [mpv-player/mpv commit a9a9e5e](https://github.com/mpv-player/mpv)
+- **FRC**: https://github.com/aiaf/Stillcolor
 
 ---
 

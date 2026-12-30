@@ -42,6 +42,13 @@ def make_video():
                     vague = True
                     log.append("file name says nothing about the title")
             v = scan_video(req["source"])
+            # If the filename puts [S05-E02] before the title inside a generic folder
+            # (e.g. Downloads/[S05-E02] Black Clover.mkv), guessit puts the folder name
+            # in v.series and the actual show name in v.title.
+            if getattr(v, "series", None) and getattr(v, "title", None):
+                low_stem = stem.lower()
+                if v.series.lower() not in low_stem and v.title.lower() in low_stem:
+                    v.series, v.title = v.title, None
             return refine(v, refiners=["hash"], providers=[primary] + others, languages=languages) or v
         return Video.fromname(req["source"])
     except Exception as e:  # names like 1080p.mkv or S01E05.mkv cannot be parsed

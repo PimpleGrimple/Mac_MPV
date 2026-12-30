@@ -371,7 +371,11 @@
     if (masterPlaylistsParsed.has(key)) return;
     masterPlaylistsParsed.add(key);
 
-    const fromPage = origFetch(url).then(response => {
+    // A stream from another site's iframe must not be fetched by this page: that sends
+    // this page's referer, and the background captures it as if the player had asked.
+    let sameSite = true;
+    try { sameSite = new URL(referrer || location.href).origin === location.origin; } catch (e) {}
+    const fromPage = !sameSite ? Promise.reject(new Error('other frame')) : origFetch(url).then(response => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return response.text();
     });
@@ -580,7 +584,10 @@
       const existing = manifestRows.get(key);
       if (existing) {
         existing.state.url = url;
-        existing.state.ref = ref;
+        // Our own quality-list fetch runs in the top page and gets captured too: never
+        // let that page's referer replace the one from the player's iframe.
+        const ownPage = r => { try { return new URL(r).origin === location.origin; } catch (e) { return false; } };
+        if (!ownPage(ref) || ownPage(existing.state.ref)) existing.state.ref = ref;
         existing.state.expiry = extractExpiryEpoch(url);
         updateEntryDisplay(existing, url);
         return;

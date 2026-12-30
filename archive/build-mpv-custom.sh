@@ -353,6 +353,7 @@ if [ "$ENABLE_METAL" = "true" ]; then
     _need_patch mpv/mpv-0002-metal-backend-context.patch
 fi
 _need_patch libplacebo/lp-0003-python314-utils-gen.patch
+_need_patch mpv/mpv-0003-mac-resize-after-geometry.patch
 unset -f _need_patch
 
 
@@ -1483,6 +1484,11 @@ clone_ref https://github.com/mpv-player/mpv.git mpv "$MPV_REF"
 cd mpv
 MPV_COMMIT="$(git rev-parse HEAD)"
 echo "    mpv commit: $MPV_COMMIT"
+
+# macOS: a runtime geometry change in fullscreen leaves the windowed size as the
+# render size, so the picture later shrinks into the top-left corner.
+echo "==> Patching mac resize after geometry changes..."
+echo "    $(apply_patch "$ROOT/mpv" "$PATCH_DIR/mpv/mpv-0003-mac-resize-after-geometry.patch")"
 
 COREAUDIO_PATCH_STATUS="skipped"
 if [ "$ENABLE_METAL" = "true" ]; then

@@ -22,7 +22,7 @@ SOCKET_FALLBACK = True
 
 CACHE_DIR = os.path.expanduser("~/.config/mpv/cache")
 
-YTDLP_PIPE_PATH_PATTERNS = ("uwu",)
+YTDLP_PIPE_PATH_PATTERNS = ("",)
 
 MPV_STREAM_ARGS = (
     "--force-seekable=yes",
@@ -196,6 +196,12 @@ def normalize(value):
     if value.startswith("file://"):
         value = unquote(urlsplit(value).path)
     return os.path.expanduser(value)
+
+
+def slash_ref(ref):
+    """Chrome reports a frame's initiator without the trailing slash; some CDNs 403 that."""
+    ref = str(ref or "")
+    return ref + "/" if ref and ref == origin_of(ref) else ref
 
 
 def origin_of(ref):
@@ -686,14 +692,13 @@ def pipe_play(url, title, media_type, ycmd, format_selector=None):
         binary,
         f"--input-ipc-server={pipe.ipc}",
         *MPV_PIPE_ARGS,
-        f"--force-media-title={title} [{name}]",
     ]
     if media_type in ("image", "svg"):
         mpv_cmd += [
             "--image-display-duration=inf",
             "--loop-file=inf",
         ]
-    mpv_cmd.append("-")
+    mpv_cmd += ["--{", f"--force-media-title={title} [{name}]", "-", "--}"]
 
     ytdlp_cmd = list(ycmd) + list(YTDLP_PIPE_ARGS)
     if format_selector:
@@ -783,8 +788,6 @@ def _pipe_worker_command(payload):
 def play_direct_url(url, ytdlp_path=None, title="",
                     ref="", ua="", extra_flags=(), custom=None):
     flags = list(extra_flags) + list(MPV_STREAM_ARGS)
-    if title:
-        flags.append(f"--force-media-title={title}")
     if ref:
         flags.append(f"--referrer={ref}")
     if ua:
@@ -796,7 +799,13 @@ def play_direct_url(url, ytdlp_path=None, title="",
             return False, f"Malformed custom flags: {exc}"
 
     ytdl_args = mpv_ytdl_args(ytdlp_path, ref, ua)
-    launch_args = ytdl_args + flags + ["--", url]
+    if title:
+        file_args = ["--{", f"--force-media-title={title}", url, "--}"]
+        ipc_flags = flags + [f"--force-media-title={title}"]
+    else:
+        file_args = ["--", url]
+        ipc_flags = flags
+    launch_args = ytdl_args + flags + file_args
     log(f"web launch={launch_args!r}")
 
     payloads = []
@@ -804,7 +813,7 @@ def play_direct_url(url, ytdlp_path=None, title="",
         payloads.append(prop_payload("referrer", ref))
     if ua:
         payloads.append(prop_payload("user-agent", ua))
-    payloads.append(load_payload(url, "replace", flags))
+    payloads.append(load_payload(url, "replace", ipc_flags))
 
     return launch_or_socket(launch_args, payloads, startup_args=ytdl_args)
 
@@ -822,7 +831,6 @@ def fetch_manifest(url, ref="", ua=""):
         "--silent",
         "--show-error",
         "--compressed",
-        "--http1.1",
         "--connect-timeout", "8",
         "--max-time", "20",
         "-H", "Accept: */*",
@@ -895,7 +903,7 @@ def send_message(obj):
 
 def pipe_url(url):
     path = unquote(urlsplit(url).path or "").lower()
-    return any(item.lower() in path for item in YTDLP_PIPE_PATH_PATTERNS)
+    return any(item and item.lower() in path for item in YTDLP_PIPE_PATH_PATTERNS)
 
 
 def _ytdlp_command(ytdlp, ua, ref, origin=""):
@@ -934,7 +942,7 @@ def native_dispatch(message):
             return
         ok, result = fetch_manifest(
             url.strip(),
-            str(message.get("ref", "") or ""),
+            slash_ref(message.get("ref")),
             str(message.get("ua", "") or ""),
         )
         if ok:
@@ -950,7 +958,7 @@ def native_dispatch(message):
     url = url.strip()
 
     ytdlp = find_bin("yt-dlp", message.get("ytdlp_path"))
-    ref = str(message.get("ref", "") or "")
+    ref = slash_ref(message.get("ref"))
     ua = str(message.get("ua", "") or "")
     title = clean_title(message.get("title", "video"))
     format_selector = str(message.get("format", "") or "").strip()

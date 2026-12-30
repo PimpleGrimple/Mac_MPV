@@ -31,9 +31,9 @@ $$\text{gain}(t) = \frac{\text{peak}}{\text{target\_nits}(t)}, \qquad \text{emit
          ▼
   ┌─────────────────────┐   --detach (on Alt+x / Alt+X / auto)   ┌───────────────────────────────┐
   │     main.lua        ├───────────────────────────────────────▶│       hdr_analyse.py          │
-  │  • DisplayServices  │                                        │  1. dovi_tool (RPU L1)        │
-  │  • Desktop save/    │   writes <md5>.progress.json (2s)      │  2. hdr10plus_tool (MaxScl)   │
-  │    restore          │◀─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤  3. ffmpeg max(RGB) slices    │
+  │  • DisplayServices  │                                        │  1. vs_placebo (HDR default)  │
+  │  • Desktop save/    │   writes <md5>.progress.json (2s)      │  2. dovi_tool / hdr10plus     │
+  │    restore          │◀─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤  3. ffmpeg max(RGB) (SDR/HDR) │
   │  • SDR / inv_tm /   │                                        └──────────────┬────────────────┘
   │    HDR state        │   writes <md5>.curve.json                             │
   └─────────┬───────────┘                                                       ▼
@@ -60,10 +60,10 @@ $$\text{gain}(t) = \frac{\text{peak}}{\text{target\_nits}(t)}, \qquad \text{emit
 
 | File | Location | Role |
 | :--- | :--- | :--- |
-| [`main.lua`](main.lua) | `scripts/auto_brightness/main.lua` | Entry point, `DisplayServices` FFI, desktop brightness save/restore, SDR/inv_tm/HDR baseline controller, `target-peak` sync, keybindings, `ctx` wiring. |
+| [`main.lua`](main.lua) | `scripts/auto_brightness/main.lua` | Entry point, `DisplayServices` FFI, desktop brightness save/restore, SDR/HDR baseline controller, `target-peak` sync, keybindings, `ctx` wiring. |
 | [`cabc.lua`](cabc.lua) | `scripts/auto_brightness/cabc.lua` | Curve loader & 6-stage conditioner, 60 Hz runtime actuator/shader synchronizer, `cabc_gain.hook` lifecycle manager, diagnostic HUD & scan progress poller. |
 | [`cabc_gain.hook`](cabc_gain.hook) | `scripts/auto_brightness/cabc_gain.hook` | `libplacebo` `//!HOOK OUTPUT` shader multiplying linearized pixel values by `cabc_gain`. |
-| [`hdr_analyse.py`](hdr_analyse.py) | `scripts/auto_brightness/hdr_analyse.py` | Standalone Python 3 + `dovi_tool` / `hdr10plus_tool` / `ffmpeg` HDR per-frame `max(RGB)` & `avg(RGB)` scanner with crash-safe supervisor and resumable slices. |
+| [`hdr_analyse.py`](hdr_analyse.py) | `scripts/auto_brightness/hdr_analyse.py` | Standalone Python 3 + `vs_placebo` (VapourSynth) / `dovi_tool` / `hdr10plus_tool` / `ffmpeg` per-frame `max(RGB)` & `avg(RGB)` scanner with crash-safe supervisor and resumable slices. |
 | [`cabc.conf`](../../script-opts/cabc.conf) | `script-opts/cabc.conf` | User overrides read by `mp.options.read_options(options, "cabc", ...)`. |
 
 ---
@@ -80,11 +80,12 @@ It also declares `realpath`, `CC_MD5` (from `libSystem`, used by `cabc.lua` for 
 Both `set_linear_brightness` and `set_slider_brightness` deduplicate writes using a `0.002` deadband against `last_applied_linear` / `last_applied_slider` unless `force == true`.
 
 ### 3.2 Static Level Parsing (`apply_static_levels`)
-At startup (and when relevant `auto_brightness` options change), `sdr_brightness`, `inv_tm_brightness`, and `hdr_brightness` are parsed by `parse_level()`:
+At startup (and when relevant `auto_brightness` options change), `sdr_brightness` and `hdr_brightness` are parsed by `parse_level()`:
+- `"0"`, `"0nits"`, `"off"`, or `""` → sets `options.<key>_linear = nil` (disables automatic brightness changes for that mode).
 - `"<num>nits"` (or `"<num>n..."`) → converted to `nits / display_peak_nits`.
 - `"<num>/16"` → if `DisplayServices` slider + linear APIs are available, temporarily sets the slider to `step / 16`, reads back the true linear register, and restores the original slider brightness; falls back to `(step / 16)^2.2` if unavailable.
 
-Resulting linear fractions are stored in `options.sdr_linear`, `options.inv_tm_linear`, and `options.hdr_linear` (clamped to `[0.0005, 1.0]`).
+Resulting linear fractions are stored in `options.sdr_linear` and `options.hdr_linear` (clamped to `[0.0005, 1.0]`, or `nil` when disabled).
 
 ### 3.3 HDR Detection (`is_hdr_video`)
 Returns `true` if **any** of these hold:
@@ -95,21 +96,20 @@ Returns `true` if **any** of these hold:
 5. The lowercase file `path` matches `"dovi"`, `"dolbyvision"`, `"dolby.vision"`, or `"[.%-_]dv[.%-_]"` (fallback before `video-params` settles on some Profile 5 files).
 
 ### 3.4 Window Activity & `target-peak` Sync
-- `refresh_window_active()` sets `window_active = false` if `vo-configured` is `false`, `idle-active` is `true`, or (`only_when_focused ~= false` and `focused` is `false`).
+- `refresh_window_active()` sets `window_active = false` if `vo-configured` is `false`, `idle-active` is `true`, or `focused` is `false`.
 - `sync_target_peak()` saves the previous `target-peak` on HDR videos and sets `target-peak` to `display_peak_nits` (`500.0`). `restore_target_peak()` restores it on `idle-active`, `file-loaded`, and `shutdown`, but only if `target-peak` still matches the value `main.lua` forced (`±0.01`).
 
 ### 3.5 Brightness Controller State Machine (`create_brightness_controller`)
-Tracks four states (`bl_state`): `nil` (desktop), `"sdr"`, `"inv_tm"`, `"hdr"`:
+Tracks three states (`bl_state`): `nil` (desktop), `"sdr"`, `"hdr"`:
 1. **Desktop capture**: Attempts up to 3 times (`BL_CAPTURE_MAX_ATTEMPTS = 3`) to save both `bl_desktop` (slider, only if `<= 0.999` so an uninitialized `1.0` doesn't overwrite a dimmed desktop) and `bl_desktop_lin` (linear).
 2. **Active playback**:
    - HDR + `cabc.is_enabled() and cabc.is_active()` → `apply_hdr_target(true)`: cancels any baseline fade, invalidates write caches, and calls `cabc.reapply_current()`.
-   - HDR without active CABC → writes `options.hdr_linear`.
-   - `inverse-tone-mapping == true` → writes `bl_current_invtm`.
-   - Otherwise (if `jump_to_sdr_on_start == true`) → writes `bl_current_sdr`.
+   - HDR without active CABC → writes `options.hdr_linear` (or leaves desktop brightness if `hdr_brightness` is `"0"`/`"off"`).
+   - SDR + `cabc.lua` `sdr_cabc = true` (with active curve) → yields to `cabc.lua` (`true, "sdr"`).
+   - SDR otherwise → writes `options.sdr_linear` (or leaves desktop brightness if `sdr_brightness` is `"0"`/`"off"`).
 3. **Leaving / unfocusing / idle / shutdown**:
    - If leaving active HDR CABC, calls `cabc.suspend()` (which resets `cabc_gain` to `1.0` and removes the HUD).
-   - Restores `bl_desktop_lin` (when coming from linear HDR) or `bl_desktop` (slider), optionally using a 12-step async timer fade (`fade`) or an 8-step `nanosleep` blocking fade (`shutdown_fade`).
-   - If `remember_sdr_adjustments == true`, records the user's current SDR linear brightness before leaving `"sdr"`.
+   - Restores `bl_desktop_lin` (when coming from linear HDR) or `bl_desktop` (slider), using a 12-step async timer fade (`fade`) on focus/idle or instant write on `shutdown`.
 
 ### 3.6 Lifecycle Event Order (`file-loaded`)
 On `file-loaded`:
@@ -134,11 +134,11 @@ If no curve is cached and no export is in flight, `try_engage()` checks `<md5>.p
 Whenever a curve loads or any curve-shaping option changes (`schedule_curve_recompute` debounced at `120 ms`), `cabc.lua` transforms the raw `{t, p, a, cut}` series into `{t, nits, cut}`:
 
 1. **Step 1 — Windowed Percentile Despike (`windowed_percentile`)**:
-   Suppresses isolated 1–2 frame specular spikes over `hdr_despike_window` (`0.15s`) at `hdr_peak_percentile` (`99.995`).
+   Suppresses isolated 1–2 frame specular spikes over `hdr_despike_window` (`0.15s`) at `hdr_peak_percentile` (`99.995`), **resetting the sliding window on `series[i].cut`** so previous-scene peaks never bleed across bright-to-dark scene cuts.
    - When `pct >= 99.9`, uses an $O(N)$ monotonic deque sliding maximum (zero per-frame table allocations or sorts).
    - When `pct < 99.9`, uses a head-indexed sliding window with a single reused scratch array.
 2. **Step 2 — Cut Detection (`is_cut`)**:
-   Marks frame `i` as a cut if `series[i].cut == true` **or** `is_confirmed_jump()` detects a jump $\ge$ `scene_threshold_high` (`12.0 dB` $\approx 4\times$ nits ratio, using $20\log_{10}(v / v_{\text{prev}})$) sustained for `cut_confirm_samples` (`2` frames), rate-limited by `cut_min_interval` (`0.3s`).
+   Marks frame `i` as a cut if `series[i].cut == true` **or** (`scene_threshold_high > 0` and `is_confirmed_jump()` detects a jump $\ge$ `scene_threshold_high` `12.0 dB` $\approx 4\times$ nits ratio, using $20\log_{10}(v / v_{\text{prev}})$ sustained for `cut_confirm_samples` `2` frames), rate-limited by `cut_min_interval` (`0.3s`). Setting `scene_threshold_high = 0` disables fallback jump detection so only native/exported cuts are used.
 3. **Step 3 — Peak / Average Blend (`eff`)**:
    - If `preserve_highlights == true`: `eff[i] = pct_vals[i]` (100% peak).
    - If `preserve_highlights == false`: `eff[i] = (1 - avg_weight) * pct_vals[i] + avg_weight * series[i].a`.
@@ -153,24 +153,23 @@ Whenever a curve loads or any curve-shaping option changes (`schedule_curve_reco
    Shapes physical rise with `hw_tau = 0.06s` and fall with `backlight_decay` dB/s, passing `is_cut[i]` straight through without smearing.
 
 ### 4.3 Curve Sampling (`sample_curve`)
-Binary-searches `curve` for `t`:
+Binary-searches `curve` for `t` and returns `(nits, idx)`:
 - If `p2.cut == true` (or `p2.t - p1.t <= 0.0001`), returns `p1.nits` without interpolating across the cut boundary (preventing 1-frame pre-cut ramp bleed).
 - Otherwise linearly interpolates between `p1` and `p2`.
 
 ### 4.4 60 Hz Runtime Actuator & Shader Synchronizer (`frame_timer` → `step_runtime_smoothing`)
 `engage_curve_mode` attaches `cabc_gain.hook` (and watches `glsl-shaders` so if another profile/script clears shaders, `cabc_gain.hook` is re-appended automatically) and starts a `1/60s` periodic timer:
 1. Calls `update_cabc_curve_playback(t)` with `mp.get_property_number("time-pos", nil)`:
-   - Checks `is_hdr_cached()` (`HDR_CACHE_TTL = 0.008s`); if HDR disappears for `> 2.0s` (`HDR_GATE_GIVEUP_S`), disengages CABC and resets brightness.
-   - Computes `rt_linear_target` (`target_nits / peak` if `gain_enabled`, else `static_hdr_linear()`) and `rt_gain_target`.
+   - Checks `is_hdr_cached()` (`HDR_CACHE_TTL = 0.008s`) when playing HDR; if HDR disappears for `> 2.0s` (`HDR_GATE_GIVEUP_S`), disengages CABC and resets brightness.
+   - Samples backlight at `t + backlight_sync_lead * speed` (`0.020s` default) and shader at `t - shader_delay * speed` (`0.0` default = exact video sync), flagging `rt_cut_snap` / `sh_cut_snap` independently when either crosses a `cut` frame.
+   - Computes `rt_linear_target` (`bl_nits / hw_peak` if `gain_enabled`, else `mode_peak / hw_peak`) and `sh_linear_target` (`sh_nits / hw_peak`).
 2. Calls `step_runtime_smoothing()`:
    - Computes clamped `dt` (`1/60` fallback if `<= 0` or `> 0.25`).
-   - **Backlight smoothing**: `rt_linear_current = smooth_step(rt_linear_current, rt_linear_target, dt)`.
-     `smooth_step` uses `runtime_smooth_tau` (`0.06s` default, `0.05s` in `cabc.conf`), scaled by `runtime_cut_tau_scale` (`0.4`) whenever `|target - cur| / max(|target|, 0.001) > 0.30`.
-     Writes to `DisplayServicesSetLinearBrightness(rt_linear_current, true)` whenever `|rt_linear_current - last_linear_target| > backlight_write_threshold / peak`.
+   - **Backlight smoothing**: Snaps `rt_linear_current = rt_linear_target` immediately when `rt_cut_snap` is set; otherwise applies `smooth_step(rt_linear_current, rt_linear_target, dt)` using `runtime_smooth_tau` (`0.06s` default, `0.05s` in `cabc.conf`), scaled by `runtime_cut_tau_scale` (`0.4`) whenever `|target - cur| / max(|target|, 0.001) > 0.30`.
+     Writes `DisplayServicesSetLinearBrightness(rt_linear_current, true)` whenever `|rt_linear_current - last_linear_target| > backlight_write_threshold / peak`.
    - **Shader gain synchronization**:
-     - If `|shader_delay| < 1e-4`: `gain_lin_current = rt_linear_current` (exact 1:1 frame lock so `backlight × gain == peak`).
-     - If `shader_delay ~= 0`: samples `sample_curve(t - shader_delay)` and applies the identical `smooth_step` filter.
-     - Computes `desired = clamp(1 / gain_lin_current, 1.0, peak / min_nits)`, optionally damped by `sync_shader_ramp` (ms).
+     - Snaps `gain_lin_current = sh_linear_target` on `sh_cut_snap`, otherwise applies the identical `smooth_step(gain_lin_current, sh_linear_target, dt)`.
+     - Computes `desired = clamp((mode_peak / peak) / gain_lin_current, 1.0, mode_peak / min_nits)`, optionally damped by `sync_shader_ramp` (ms).
      - Pushes at 60 Hz whenever `|gain - last_gain| > 0.0005 * max(gain, 1.0)` using `change-list glsl-shader-opts add cabc_gain=%.4f` (preserving other shaders' options).
    - Calls `update_osd(rt_linear_current * peak, gain)` (throttled to `osd_update_interval = 0.067s`).
 
@@ -211,40 +210,31 @@ vec4 hook()
 
 ## 6. How `hdr_analyse.py` Works (Offline / Detached Background Scanner)
 
-`hdr_analyse.py` probes the file with `ffprobe` and tries three backends in priority order (unless overridden with `--method`):
+`hdr_analyse.py` probes the file with `ffprobe` and routes to one of two focused pipelines (override with `--method`):
 
-### 6.1 Backends
-1. **Dolby Vision (`dovi_tool`)**:
-   Runs `dovi_tool extract-rpu` followed by `dovi_tool export -l level1=... -d scenes=... -f json`. Converts 12-bit RPU `max_pq` / `avg_pq` (`0..4095`) via ST.2084 EOTF (`pq_to_nits`) and records native RPU scene cuts. Typically finishes in ~3s with no video decode.
-2. **HDR10+ (`hdr10plus_tool`, HEVC only)**:
-   Runs a fast 50-frame probe first (`-l 50`) so plain HDR10 fails fast; if present, runs full `hdr10plus_tool extract` and reads `LuminanceParameters.MaxScl` (peak) and `AverageRGB` (avg) plus `SceneFrameIndex == 0` cuts.
-3. **FFmpeg `max(RGB)` Resumable Pipeline (`ffmpeg`)**:
-   Used for plain HDR10, HLG, AV1, or forced `--method ffmpeg` (`Alt+X`).
-   - **Decoder selection**: Uses `-hwaccel videotoolbox` except for `HWDEC_BLACKLIST = {"av1"}`, which forces `-hwaccel none -c:v libdav1d -export_side_data film_grain`.
-   - **Filter graph (`MAXRGB_GRAPH`)**:
-     1. Downscales to at most `ANALYSIS_WIDTH = 1920` px wide (`scale='min(iw,1920)':-1:flags=neighbor`) — 640px missed ~20% of small highlights by >10%; 1920px preserves small specular peaks without upscaling 720p/1080p sources.
-     2. Forces `setparams=colorspace=bt2020nc` and converts to `gbrp10le`, extracts `r/g/b`, blends `r`+`g`+`b` with `lighten` to compute per-pixel $\max(R,G,B)$.
-     3. Converts to `yuv420p10le` and runs `signalstats,metadata=print` to log `YMAX` and `YAVG` per frame in limited-range 10-bit (`64..940`), which are then mapped through `pq_to_nits` or `hlg_to_nits` (for `arib-std-b67`).
-   - **Scene-cut derivation (`_derive_scene_cuts`)**: Marks `cut = True` when `|Δa| / max(prev_a, 2.0) > 0.20` or `|Δp| / max(prev_p, 2.0) > 0.50`, separated by at least `0.4s` (disabled with `--no-scdet`).
-   - **Resumable slices**: Splits duration into `SEGMENT_SEC = 300s` slices (`HDR_SEGMENT_SEC` env override) with `0.5s` overlap (`SEGMENT_OVERLAP`), deduplicated using `max(0.002, 0.4 / fps)`. Hardware-decoded codecs run `1` worker; software-decoded codecs run `WORKERS = 2` parallel `ffmpeg` processes at `nice 10` (`NICE_LEVEL = 10`) with up to `3` retries per slice.
+### 6.1 Active Pipelines
+1. **`vs_placebo` Post-Tone-Map Pass (`placebo`, default for HDR)**:
+   Measures actual `libplacebo` `spline` tone-mapped display luminance matching `[HDR]` in `mpv.conf`:
+   - Re-execs directly into `~/.config/mpv/VapourSynth/venv/bin/python` (with `DYLD_LIBRARY_PATH` and `VK_ICD_FILENAMES` set) — no extra supervisor/worker hop.
+   - Streams `yuv420p16le` frames (`<= 1920px` wide) from `ffmpeg` using a bounded sliding-window reader thread + drained `stderr` + `stats.frames(prefetch=8)`.
+   - For Dolby Vision files (`dovi_tool` available), extracts per-frame RPU NALUs (`dovi_tool extract-rpu`), attaches `DolbyVisionRPU`, runs `core.placebo.Tonemap(..., src_csp=3, use_dovi=1)`, and uses native DV scene cuts (`dovi_tool export -d scenes=...`).
+   - For HDR10/HLG, sets `src_csp=1` (PQ) or `2` (HLG) with `src_max` from `MaxCLL` → `MasteringDisplayMaxLuminance` → `1000.0`, `dst_csp=1` (PQ), `dst_prim=12` (Display P3), `dst_max=target_peak` (default from `auto_brightness.conf` `display_peak_nits`/`hdr_brightness` or `500.0`), `dst_min=dst_max/1000`, `dynamic_peak_detection=0`, `gamut_mapping=1`, `tone_mapping_function_s="spline"`, `contrast_recovery=0.3`.
+   - Converts output to `RGB48` (`2020ncl`, `limited`) and computes `max(R,G,B)` and `avg(R,G,B)` via `akarin.Expr` (fallback `std.Expr`) + `std.PlaneStats` in nits (`pq_to_nits`).
+2. **FFmpeg SDR `max(RGB)` (`ffmpeg`, default for SDR)**:
+   Decodes SDR (`bt709`) via `videotoolbox` (or `libdav1d` for AV1), scales to `<= 1920px`, computes per-pixel `max(R,G,B)` in `gbrp10le`, and streams `signalstats` directly over `stdout` (`metadata=print:file=-`) with zero temporary disk files, converting via gamma `2.2` (`sdr_to_nits(peak=100.0)`) and `_derive_scene_cuts()`.
 
-### 6.2 Detached Supervisor & Crash Recovery
-When launched by `cabc.lua` with `--detach`:
-1. `launch_detached` spawns a new session (`start_new_session=True`), logs to `<md5>.log`, and returns immediately.
-2. `supervise` acquires `<md5>.lock`, starts a 2s heartbeat thread (`_Progress`) computing live completion %, speed (`x realtime`), and ETA from completed `seg_NNNN.txt` files plus the tail `pts_time` of active `seg_*.tmp` files, and writes `<md5>.progress.json` atomically.
-3. If the worker crashes or exits with `EXIT_RESUME (75)`, `supervise` restarts it (up to `MAX_RESTARTS = 10`, or 3 stalled restarts with no new segments) while preserving all completed segments.
-4. On completion, writes `<md5>.curve.json` atomically, deletes `.partial/` and `.lock`, marks `.progress.json` `"done"`, and sends a macOS notification (`osascript`, `--notify`). Closing `mpv` mid-scan does **not** interrupt the background supervisor.
+### 6.2 Archived Backup Methods (`archive/deprecated/hdr_analyse_backup.py`)
+The older fast metadata-only and raw pre-tone-map HDR backends (`dovi_tool` L1 ~3s RPU scan, `hdr10plus_tool` MaxScl scan, and resumable segmented `ffmpeg` HDR `max(RGB)` slices) are preserved in [`archive/deprecated/hdr_analyse_backup.py`](../../archive/deprecated/hdr_analyse_backup.py). They write the exact same `<md5>.curve.json` schema and can be run standalone anytime you want a ~3s metadata-only HDR curve instead of full `vs_placebo` tone-mapping.
 
-### 6.3 CLI Flags (`hdr_analyse.py`)
+### 6.3 Detached Execution & CLI Flags (`hdr_analyse.py`)
 ```text
-hdr_analyse.py <video> [--force] [--fresh] [--no-scdet] [--workers N] [--method auto|dovi|hdr10plus|ffmpeg] [--detach]
+hdr_analyse.py <video> [--force] [--no-scdet] [--method auto|placebo|ffmpeg] [--target-peak N] [--detach]
 ```
-- `--force`: Re-analyze even if `<md5>.curve.json` exists (reuses `.partial/` slices if present).
-- `--fresh`: Discard saved `.partial/` progress and start from zero.
-- `--no-scdet`: Skip `_derive_scene_cuts` on FFmpeg scans.
-- `--workers` / `--chunks`: Number of parallel FFmpeg workers for software-decoded codecs.
-- `--method`: Force `dovi`, `hdr10plus`, or `ffmpeg`.
-- `--detach`: Daemonize into own session and exit immediately.
+- `--force`: Re-analyze even if `<md5>.curve.json` exists.
+- `--no-scdet`: Skip scene-cut derivation (`_derive_scene_cuts` / `dv_cuts`) and only mark frame 0 as a cut.
+- `--method`: `auto` (`placebo` for HDR, `ffmpeg` for SDR) or force `placebo` / `ffmpeg`.
+- `--target-peak`: Target peak nits for `placebo` (defaults to `display_peak_nits`/`hdr_brightness` in `auto_brightness.conf`, or `500.0`).
+- `--detach`: Daemonize into own session (`<md5>.log`, `<md5>.progress.json`, `<md5>.lock`, macOS notification on completion) and exit immediately.
 
 ---
 
@@ -269,23 +259,17 @@ All generated artifacts live in `~/.config/mpv/cache/scripts/hdr_analysis/`, key
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `display_peak_nits` | `500.0` | Panel HDR/EDR peak luminance in nits (also synced to `target-peak`). |
-| `display_id` | `1` | CoreGraphics / DisplayServices display ID. |
-| `hdr_brightness` | `"500nits"` | Fallback static HDR level (`"Nnits"` or `"k/16"`). |
-| `inv_tm_brightness` | `"120nits"` | Target backlight when `inverse-tone-mapping=yes`. |
-| `sdr_brightness` | `"80nits"` | Target backlight for SDR playback. |
-| `jump_to_sdr_on_start` | `true` | Apply `sdr_brightness` on SDR videos. |
-| `remember_sdr_adjustments` | `false` | Preserve manual brightness slider changes made during SDR playback. |
+| `hdr_brightness` | `"500nits"` | Fallback static HDR level (`"Nnits"`, `"k/16"`, or `"0"`/`"off"` to disable). |
+| `sdr_brightness` | `"80nits"` | Target backlight for SDR playback (`"Nnits"`, `"k/16"`, or `"0"`/`"off"` to disable). |
 | `fade` / `fade_duration` | `true` / `0.1` | 12-step async fade when restoring desktop brightness. |
-| `shutdown_fade` / `shutdown_fade_duration` | `false` / `0.1` | 8-step blocking `nanosleep` fade on `mpv` quit. |
-| `only_when_focused` | `true` | Only control display brightness while `mpv` is focused, configured, and non-idle. |
 
 ### 8.2 `script-opts/cabc.conf` (prefix `"cabc"`, defaults in `cabc.lua` vs current `cabc.conf`)
 | Option | `cabc.lua` Default | `cabc.conf` Value | Description |
 | :--- | :--- | :--- | :--- |
-| `enable_hdr_cabc` | `true` | — | Master enable for CABC. |
+| `hdr_cabc` | `true` | — | Master enable for HDR CABC. |
+| `sdr_cabc` | `false` | `yes` | Allow `cabc.lua` to manage SDR curves when a curve is cached. |
 | `disable_on_battery` | `true` | — | Automatically disengage CABC (and detach `cabc_gain.hook`) when `battery.lua` sets `user-data/battery=true` to avoid fighting `[battery]` (`glsl-shaders=""`). |
 | `auto_export_hdr_curve` | `false` | — | Automatically start `hdr_analyse.py --detach` when an uncached HDR file loads. |
-| `analysis_method` | `"auto"` | — | Default backend (`auto`, `dovi`, `hdr10plus`, `ffmpeg`). |
 | `min_panel` | `1.0` | — | Hard floor in nits (clamped $\ge 0.1$). |
 | `backlight_write_threshold` | `0.25` | `0.05` | Minimum nit change before issuing a `DisplayServices` write. |
 | `show_hud` | `true` | — | Show diagnostic / scan HUD overlays. |
@@ -302,8 +286,9 @@ All generated artifacts live in `~/.config/mpv/cache/scripts/hdr_analysis/`, key
 | `backlight_lead_time` | `0.15` | `0.15` | Cut-bounded lookahead window (s) for intra-scene rises. |
 | `runtime_smooth_tau` | `0.06` | `0.05` | 60 Hz actuator smoothing time constant (s). |
 | `runtime_cut_tau_scale` | `0.4` | `0.4` | Tau multiplier when jump exceeds 30% (`0.05 * 0.4 = 20 ms`). |
+| `backlight_sync_lead` | `0.016` | — | Media-time lead (s, scaled by `speed`) to compensate for 60 Hz polling + hardware/VO pipeline latency. |
 | `sync_shader_ramp` | `0.0` | — | Extra shader-only lag in ms (`0` = disabled). |
-| `shader_delay` | `0.0` | — | Manual shader trim (s) relative to `DisplayServices` write (`+` delays shader, `-` advances). |
+| `shader_delay` | `0.0` | — | Optional shader offset (s, scaled by `speed`) relative to `time-pos` (`0.0` = exact 1:1 lock with `rt_linear_current`). |
 
 ---
 
@@ -316,8 +301,7 @@ Registered in `main.lua` via `mp.add_key_binding` + `mp.register_script_message`
 | `Alt+b` | `toggle-cabc-hud` | Toggle both the live CABC diagnostic HUD and the background scan progress HUD. |
 | `Ctrl+g` | `toggle-cabc-gain` | Toggle shader gain compensation (`ACTIVE` vs `BYPASSED (1.00x)` + static `hdr_brightness`). |
 | `Alt+h` / `Alt+H` | `cabc-toggle-highlights` | Toggle `PRESERVE (100% True Peak)` vs `CONSISTENT (avg_weight Blended)` and recompute curve. |
-| `Alt+x` | `cabc-export-metadata` | Launch detached HDR scan using `analysis_method` (`auto`: DoVi → HDR10+ → FFmpeg). |
-| `Alt+X` | `cabc-export-detailed` | Force detached `ffmpeg` pixel-level `max(RGB)` scan (ignores DoVi/HDR10+ fast paths). |
+| `Alt+x` | `cabc-export-metadata` | Launch detached scan using `--method auto` (`vs_placebo` for HDR, `ffmpeg` for SDR). |
 | — | `auto-brightness-debug` | Print & show OSD summary of focus/VO/HDR/peak/brightness controller state. |
 | — | `auto-brightness-cabc-debug` | Print & show OSD summary of shader path, CABC state, and active `glsl-shaders`. |
 
@@ -343,13 +327,8 @@ tone-mapping=spline
    - When `target-trc=srgb` drives an SDR/EDR sRGB surface, `pow(2.2)` approximates the sRGB EOTF/OETF closely (which is why brightness compensation visually tracks!), though sRGB has a linear segment below `0.04045` (`x / 12.92`) where `pow(2.2)` diverges slightly in deep shadows. Testing exact piecewise sRGB vs `pow(2.2)` may eliminate subtle near-black shadow shift under high gain (`20x–50x`).
    - If `target-colorspace-hint=yes` dynamically switches the macOS swapchain to `PQ` (`ST.2084`) on certain macOS/mpv builds, `pow(2.2)` is *not* linear light—it compresses midtones/highlights nonlinearly while still brightening them enough to mask the error unless compared A/B against native brightness. Confirm whether the swapchain stays sRGB/extended-sRGB or enters PQ mode, and whether conditional `cabc_trc` (sRGB vs PQ vs HLG) is ever triggered in practice.
 
-### 10.2 TODO: Drive CABC from Post-Tone-Mapper Output Instead of Source Metadata
-**The core limitation:** `hdr_analyse.py` measures **source** frame luminance (`PQ`/`HLG` nits in `[0, 10000]`), not **post-tone-mapper** luminance (`tone-mapping=spline`, `target-peak=500`, `hdr-contrast-recovery=0.3`).
-- In scenes where the source peaks at 1,500–4,000 nits, `spline` tone-mapping compresses highlights down into `0..500` nits and shifts the midtone/highlight knee; source metadata sees `>500` nits and pegs the backlight at `500` nits, which is fine at peak, *but* in medium scenes (`200–600` nits) where `spline` compresses pixels down to e.g. `150–300` nits, tracking source nits leaves the backlight brighter than the tone-mapped frame actually needs (wasting dimming headroom and increasing black floor).
-- **Why there is no clean API today:** `libplacebo` (`vo=gpu-next`) runs tone-mapping inside the GPU render pass (`pl_renderer`) and does not expose post-tone-mapped frame `max(RGB)` / `avg` back to `mpv` Lua scripts (nor does `mpv` expose `pl_frame.pts` to user shaders).
-- **Possible future paths:**
-  1. **Offline tone-mapper modeling in `hdr_analyse.py`**: Apply `libplacebo` (`pl_tone_map_spline` / `ffmpeg` `libplacebo` filter with matching `peak_detect=false:tonemapping=spline:target_peak=500`) inside `MAXRGB_GRAPH` before `signalstats`, so the cached `.curve.json` directly reflects post-`spline` display nits without needing runtime GPU readback!
-  2. **Runtime GPU hook + async 1×1 readback / upstream `mpv` patch**: Expose post-tonemap frame stats (or `input_pts` to user shaders) directly from `vo_gpu_next` / `libplacebo`.
+### 10.2 Post-Tone-Mapper Analysis (`vs_placebo` — Implemented)
+Implemented in `hdr_analyse.py` (`--method placebo`, default for HDR in `--method auto`) using VapourSynth + `libvs_placebo.dylib` (`spline`, `target-peak`, `contrast_recovery=0.3`, `DolbyVisionRPU`). Runtime GPU readback from `vo=gpu-next` remains unimplemented because `libplacebo` does not expose post-tonemap frame stats to Lua.
 
 ### 10.3 TODO: Reimplement Live Mode (Zero-Scan Playback)
 Pre-scanning works cleanly once cached, but uncached files currently stay at static `hdr_brightness` until a background scan finishes.

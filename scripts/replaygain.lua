@@ -10,6 +10,7 @@ local opts = {
     auto_bake_debounce = 10,
     filter_label = "replaygain",
     auto_bake = "false",
+    bake_method = "copy",  -- "copy" (ffmpeg temp file) or "inplace" (mkvpropedit)
     auto_scan = "true",
     stream_cache_mb = 50,
     stream_cache_sec = 30,
@@ -22,7 +23,7 @@ options.read_options(opts, "replaygain")
 -- match = case-insensitive substring of the output device's name (as shown in
 -- the Sound menu). Applied each time the device becomes the main output.
 local slider_devices = {
-    { match = "earwaxplug", step = 5 },
+    { match = "earwaxplug", step = 4 },
  -- { match = "coreaudio/AppleUSBAudioEngine", step = 10 },
 }
 
@@ -605,6 +606,75 @@ local function sync_track()
     load_replaygain(abs, ff)
 end
 
+-- IN-PLACE BAKE (Matroska): edits the tags inside the file, no temp copy
+local MKV_EXT = { mkv = true, mka = true, webm = true }
+
+local function has_video()
+    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type == "video" and not t.albumart and not t.image then return true end
+    end
+    return false
+end
+
+local function run_mkv(tool, args, cb)
+    local brew = "/opt/homebrew/bin/" .. tool
+    table.insert(args, 1, utils.file_info(brew) and brew or tool)
+    mp.command_native_async({ name = "subprocess", args = args, playback_only = false,
+        capture_stdout = true, capture_stderr = true },
+    function(ok, res, err)
+        -- MKVToolNix exits with 1 for warnings, 2 for errors
+        if ok and res and (res.status == 0 or res.status == 1) then cb(res.stdout)
+        else cb(nil, tool .. ": " .. tostring(res and (res.stdout .. res.stderr):sub(-300) or err)) end
+    end)
+end
+
+-- Keep every existing tag of this track; replace only the gain and peak entries.
+local function merge_tags(xml, uid, entries)
+    local blocks = {}
+    for block in xml:gmatch("<Tag>.-</Tag>") do
+        if block:find("<TrackUID>" .. uid .. "</TrackUID>", 1, true) then blocks[#blocks + 1] = block end
+    end
+    if #blocks == 0 then blocks[1] = "<Tag><Targets/></Tag>" end
+    local body, add = table.concat(blocks, "\n"), ""
+    for _, e in ipairs(entries) do
+        local any_case = e[1]:gsub("%a", function(c) return "[" .. c:upper() .. c:lower() .. "]" end)
+        body = body:gsub("<Simple>%s*<Name>" .. any_case .. "</Name>.-</Simple>%s*", "")
+        if e[2] then
+            add = add .. "<Simple><Name>" .. e[1] .. "</Name><String>" .. e[2] .. "</String></Simple>"
+        end
+    end
+    body = body:sub(1, -7) .. add .. "</Tag>"  -- -7 drops the last "</Tag>"
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<Tags>\n' .. body .. "\n</Tags>\n"
+end
+
+local function bake_inplace(path, n, entries, done)
+    run_mkv("mkvmerge", { "-J", path }, function(json, err)
+        if not json then return done(false, err) end
+        -- UIDs are 64-bit: quote them so the JSON parser can't round them
+        local info = utils.parse_json((json:gsub('("uid":%s*)(%d+)', '%1"%2"')))
+        local uid, i = nil, 0
+        for _, t in ipairs(info and info.tracks or {}) do
+            if t.type == "audio" then
+                if i == n then uid = t.properties and t.properties.uid end
+                i = i + 1
+            end
+        end
+        if not uid then return done(false, "audio track not found in file") end
+        run_mkv("mkvextract", { path, "tags", "-" }, function(xml, err2)
+            if not xml then return done(false, err2) end
+            local tmp = os.tmpname()
+            local f = io.open(tmp, "w")
+            if not f then return done(false, "can't write " .. tmp) end
+            f:write(merge_tags(xml, uid, entries))
+            f:close()
+            run_mkv("mkvpropedit", { path, "--tags", "track:a" .. (n + 1) .. ":" .. tmp }, function(out, err3)
+                os.remove(tmp)
+                done(out ~= nil, err3)
+            end)
+        end)
+    end)
+end
+
 -- HARDBAKE
 hardbake = function()
     if baking then mp.osd_message("Hardbake already in progress…", 2) return end
@@ -623,8 +693,48 @@ hardbake = function()
     local base, ext = filename:match("^(.*)%.([^%.]+)$")
     local tmp = utils.join_path(dir, "." .. (base or filename) .. ".rgtmp" .. (ext and ("." .. ext) or ""))
 
-    local args = { "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-i", path, "-map", "0", "-c", "copy" }
+    local saved_delta = eff - file_gain
+    local function saved()
+        if current_path == path then
+            baseline_gain, file_gain, disk_peak, delta = eff, eff, pending_peak, 0.0
+            has_tags_current = true
+            sync_native()
+            sync_filter()
+            mp.osd_message(string.format("Saved ✓  %s = %s  (Δ was %s)",
+                write_key, fmt_gain(eff), fmt_gain(saved_delta)), 3)
+        end
+        msg.info(string.format("replaygain: wrote %s=%s to %s", write_key, fmt_gain(eff), path))
+    end
+
     local el = (ext and ext:lower()) or ""
+    if opts.bake_method == "inplace" then
+        if MKV_EXT[el] then
+            for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+                if t.type == "audio" and t.selected and t.external then
+                    mp.osd_message("Cannot bake an external audio track in place", 3) return
+                end
+            end
+            local n = get_audio_relative_index()
+            if not n then mp.osd_message("No audio track", 2) return end
+            baking = true
+            mp.osd_message(string.format("Writing %s = %s in place…", write_key, fmt_gain(eff)), 999)
+            bake_inplace(path, n, {
+                { write_key, string.format("%+.2f dB", eff) },
+                { peak_key, pending_peak and tostring(pending_peak) },
+            }, function(ok, err)
+                baking = false
+                if ok then return saved() end
+                if current_path == path then mp.osd_message("In-place bake FAILED\n" .. tostring(err), 5) end
+                msg.error("replaygain: " .. tostring(err))
+            end)
+            return
+        elseif has_video() then
+            mp.osd_message("In-place bake is MKV only; ." .. el .. " left unchanged", 4)
+            return
+        end
+    end
+
+    local args = { "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-i", path, "-map", "0", "-c", "copy" }
     if el == "mp4" or el == "m4a" or el == "mov" or el == "m4v" then
         table.insert(args, "-movflags"); table.insert(args, "use_metadata_tags")
     end
@@ -642,7 +752,6 @@ hardbake = function()
     end
     table.insert(args, tmp)
 
-    local saved_delta = eff - file_gain
     baking = true
     mp.osd_message(string.format("Writing %s = %s…", write_key, fmt_gain(eff)), 999)
     msg.info("replaygain: " .. table.concat(args, " "))
@@ -666,15 +775,7 @@ hardbake = function()
                     return
                 end
             end
-            if still_current then
-                baseline_gain, file_gain, disk_peak, delta = eff, eff, pending_peak, 0.0
-                has_tags_current = true
-                sync_native()
-                sync_filter()
-                mp.osd_message(string.format("Saved ✓  %s = %s  (Δ was %s)",
-                    write_key, fmt_gain(eff), fmt_gain(saved_delta)), 3)
-            end
-            msg.info(string.format("replaygain: wrote %s=%s to %s", write_key, fmt_gain(eff), path))
+            saved()
         else
             os.remove(tmp)
             local tail = result and result.stderr and result.stderr:sub(-400) or ""

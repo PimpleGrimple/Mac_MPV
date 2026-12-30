@@ -192,7 +192,7 @@ local function normalize_title(title)
         return
     end
 
-    local forced = mp.get_property("force-media-title", "")
+    local forced = mp.get_property("file-local-options/force-media-title", "")
     if forced ~= "" and forced ~= last_forced_title then
         return
     end
@@ -201,14 +201,11 @@ local function normalize_title(title)
     log_unmapped_chars(suspects, title)
     if changed and clean ~= forced then
         last_forced_title = clean
-        mp.set_property("force-media-title", clean)
+        mp.set_property("file-local-options/force-media-title", clean)
     end
 end
 
 mp.register_event("start-file", function()
-    if last_forced_title ~= nil and mp.get_property("force-media-title") == last_forced_title then
-        mp.set_property("force-media-title", "")
-    end
     last_forced_title = nil
 end)
 

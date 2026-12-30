@@ -9,24 +9,16 @@ local ffi   = require("ffi")
 -- ── Options ────────────────────────────────────────────────────────────────
 local options = {
     display_peak_nits        = 500.0,
-    display_id               = 1,
-
     hdr_brightness           = "500nits",
-    inv_tm_brightness        = "120nits",
     sdr_brightness           = "80nits",
-    jump_to_sdr_on_start     = true,
-    remember_sdr_adjustments = false,
     fade                     = true,
     fade_duration            = 0.1,
-    shutdown_fade            = false,
-    shutdown_fade_duration   = 0.1,
-    only_when_focused        = true,
 }
 
-options.hdr_linear    = 1.0
-options.inv_tm_linear = 0.22
-options.sdr_linear    = 0.41
+options.hdr_linear = 1.0
+options.sdr_linear = 0.41
 
+local DISPLAY_ID = 1
 local ctx = {}
 local brightness = nil
 
@@ -37,11 +29,10 @@ local refresh_window_active
 opt.read_options(options, "auto_brightness", function(list)
     if refresh_window_active then refresh_window_active() end
     if list and apply_static_levels then
-        for _, k in ipairs({ "display_peak_nits", "hdr_brightness",
-                             "inv_tm_brightness", "sdr_brightness" }) do
+        for _, k in ipairs({ "display_peak_nits", "hdr_brightness", "sdr_brightness" }) do
             if list[k] then
                 apply_static_levels()
-                list["hdr_linear"], list["inv_tm_linear"], list["sdr_linear"] = true, true, true
+                list["hdr_linear"], list["sdr_linear"] = true, true
                 break
             end
         end
@@ -63,16 +54,10 @@ ffi.cdef[[
     int DisplayServicesSetLinearBrightness(uint32_t display, float brightness);
     char *realpath(const char *path, char *resolved_path);
     unsigned char *CC_MD5(const void *data, uint32_t len, unsigned char *md);
-    struct timespec {
-        long tv_sec;
-        long tv_nsec;
-    };
-    int nanosleep(const struct timespec *req, struct timespec *rem);
 ]]
 local ds_ok, ds = pcall(ffi.load,
     "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
-local b_buf   = ffi.new("float[1]")
-local lin_buf = ffi.new("float[1]")
+local ds_buf = ffi.new("float[1]")
 
 local function resolve_ds_symbol(name)
     if not ds_ok then return nil end
@@ -98,12 +83,6 @@ local function warn_ds_unavailable()
     elseif not ds_linear_ok then
         msg.warn("auto-brightness: DisplayServices linear brightness API is unavailable")
     end
-end
-
-local function get_display_id()
-    local id = tonumber(options.display_id)
-    if not id or id < 0 then return 1 end
-    return math.floor(id)
 end
 
 -- ── Shared state ──────────────────────────────────────────────────────────
@@ -133,59 +112,36 @@ local function invalidate_caches()
     last_applied_slider = -1
 end
 
-local function get_slider_brightness()
-    if ds_slider_ok then
-        local rc = ds_get_brightness(get_display_id(), b_buf)
-        if rc == 0 then return tonumber(b_buf[0]) end
+local function ds_read(ok, fn)
+    if ok and fn(DISPLAY_ID, ds_buf) == 0 then
+        return tonumber(ds_buf[0])
     end
     warn_ds_unavailable()
     return nil
 end
 
-local function get_linear_brightness()
-    if ds_linear_ok then
-        local rc = ds_get_linear_brightness(get_display_id(), lin_buf)
-        if rc == 0 then return tonumber(lin_buf[0]) end
-    end
-    warn_ds_unavailable()
-    return nil
-end
-
-local function set_linear_brightness(lin, force)
-    if not ds_linear_ok then
+local function ds_write(ok, fn, val, lo, hi, cache_key, force)
+    if not ok then
         warn_ds_unavailable()
         return false
     end
-    lin = math.max(0.0005, math.min(1.0, lin))
-    if force or math.abs(lin - last_applied_linear) > 0.002 then
-        last_applied_linear = lin
-        return ds_set_linear_brightness(get_display_id(), lin) == 0
+    val = math.max(lo, math.min(hi, val))
+    local prev = cache_key == "linear" and last_applied_linear or last_applied_slider
+    if force or math.abs(val - prev) > 0.002 then
+        if cache_key == "linear" then
+            last_applied_linear = val
+        else
+            last_applied_slider = val
+        end
+        return fn(DISPLAY_ID, val) == 0
     end
     return true
 end
 
-local function set_slider_brightness(slider, force)
-    if not ds_slider_ok then
-        warn_ds_unavailable()
-        return false
-    end
-    slider = math.max(0.0, math.min(1.0, slider))
-    if force or math.abs(slider - last_applied_slider) > 0.002 then
-        last_applied_slider = slider
-        return ds_set_brightness(get_display_id(), slider) == 0
-    end
-    return true
-end
-
-local function sleep_us(us)
-    if us <= 0 then return end
-    local sec = math.floor(us / 1000000)
-    local nsec = (us - sec * 1000000) * 1000
-    local req = ffi.new("struct timespec")
-    req.tv_sec = sec
-    req.tv_nsec = nsec
-    pcall(function() ffi.C.nanosleep(req, nil) end)
-end
+local function get_slider_brightness() return ds_read(ds_slider_ok, ds_get_brightness) end
+local function get_linear_brightness() return ds_read(ds_linear_ok, ds_get_linear_brightness) end
+local function set_linear_brightness(lin, force) return ds_write(ds_linear_ok, ds_set_linear_brightness, lin, 0.0005, 1.0, "linear", force) end
+local function set_slider_brightness(slider, force) return ds_write(ds_slider_ok, ds_set_brightness, slider, 0.0, 1.0, "slider", force) end
 
 -- ── Static levels -> linear register ──────────────────────────────────────
 local STEPS = 16
@@ -193,10 +149,17 @@ local STEPS = 16
 local function parse_level(v)
     if type(v) ~= "string" then return nil end
     v = v:lower():gsub("%s+", "")
+    if v == "" or v == "0" or v == "off" then return "off", 0 end
     local n = v:match("^([%d%.]+)n[a-z]*$")
-    if n and tonumber(n) and tonumber(n) > 0 then return "nits", tonumber(n) end
+    if n and tonumber(n) then
+        local num = tonumber(n)
+        return num == 0 and "off" or "nits", num
+    end
     local st = v:match("^([%d%.]+)/" .. STEPS .. "$")
-    if st and tonumber(st) and tonumber(st) > 0 then return "step", tonumber(st) end
+    if st and tonumber(st) then
+        local num = tonumber(st)
+        return num == 0 and "off" or "step", num
+    end
     return nil
 end
 
@@ -204,16 +167,15 @@ apply_static_levels = function()
     local peak = get_display_peak_nits()
     local levels = {}
     local need_query = false
-    for _, key in ipairs({ "sdr", "inv_tm", "hdr" }) do
+    for _, key in ipairs({ "sdr", "hdr" }) do
         local kind, value = parse_level(options[key .. "_brightness"])
         levels[#levels + 1] = { key, kind, value }
         if kind == "step" then need_query = true end
     end
 
-    local id = get_display_id()
     local orig = ffi.new("float[1]")
     local can_query = need_query and ds_slider_ok and ds_linear_ok
-        and ds_get_brightness(id, orig) == 0
+        and ds_get_brightness(DISPLAY_ID, orig) == 0
     if need_query and not can_query then
         warn_ds_unavailable()
         msg.warn("auto-brightness: cannot query macOS for 16-step levels; using a gamma 2.2 estimate")
@@ -228,8 +190,8 @@ apply_static_levels = function()
             local lin
             if kind == "step" then
                 local slider = math.max(0.0, math.min(1.0, value / STEPS))
-                if can_query and ds_set_brightness(id, slider) == 0
-                    and ds_get_linear_brightness(id, buf) == 0 then
+                if can_query and ds_set_brightness(DISPLAY_ID, slider) == 0
+                    and ds_get_linear_brightness(DISPLAY_ID, buf) == 0 then
                     lin = tonumber(buf[0])
                 else
                     lin = slider ^ 2.2
@@ -238,7 +200,10 @@ apply_static_levels = function()
             elseif kind == "nits" and peak > 0 then
                 lin = value / peak
             end
-            if lin then
+            if kind == "off" then
+                options[key .. "_linear"] = nil
+                info_parts[#info_parts + 1] = string.format("%s=off", key)
+            elseif lin then
                 options[key .. "_linear"] = math.max(0.0005, math.min(1.0, lin))
                 info_parts[#info_parts + 1] = string.format("%s=%.0f nits", key, options[key .. "_linear"] * peak)
             else
@@ -247,7 +212,7 @@ apply_static_levels = function()
         end
     end)
 
-    if can_query and ds_set_brightness(id, orig[0]) ~= 0 then
+    if can_query and ds_set_brightness(DISPLAY_ID, orig[0]) ~= 0 then
         msg.warn("auto-brightness: failed to restore original brightness after step query")
     end
     if not ok then
@@ -260,20 +225,6 @@ end
 apply_static_levels()
 
 -- ── Shared detection helpers ──────────────────────────────────────────────
-local function pq_to_nits(pq)
-    if not pq or pq <= 0 then return 0.0 end
-    local m1 = 0.1593017578125
-    local m2 = 78.84375
-    local c1 = 0.8359375
-    local c2 = 18.8515625
-    local c3 = 18.6875
-    local pq_m2 = pq ^ (1.0 / m2)
-    local num = math.max(pq_m2 - c1, 0.0)
-    local den = c2 - c3 * pq_m2
-    if den <= 0 then return 10000.0 end
-    return 10000.0 * (num / den) ^ (1.0 / m1)
-end
-
 local function is_hdr_video(vparams)
     vparams = vparams or mp.get_property_native("video-params")
     if not vparams then return false end
@@ -294,15 +245,9 @@ local window_active = false
 
 refresh_window_active = function()
     local vo_conf = mp.get_property_native("vo-configured")
-    if vo_conf ~= nil and not vo_conf then
-        window_active = false
-    elseif mp.get_property_bool("idle-active", false) then
-        window_active = false
-    elseif options.only_when_focused ~= false then
-        window_active = mp.get_property_bool("focused", false)
-    else
-        window_active = true
-    end
+    window_active = (vo_conf == nil or vo_conf)
+        and not mp.get_property_bool("idle-active", false)
+        and mp.get_property_bool("focused", false)
 end
 refresh_window_active()
 
@@ -339,8 +284,6 @@ end
 -- ── Baseline brightness controller ───────────────────────────────────────
 local function create_brightness_controller()
     local bl_state         = nil
-    local bl_current_sdr   = options.sdr_linear
-    local bl_current_invtm = options.inv_tm_linear
     local bl_fade_timer    = nil
     local bl_last_use_linear = false
     local bl_reentering = false
@@ -415,38 +358,19 @@ local function create_brightness_controller()
         end)
     end
 
-    local function bl_set_blocking(target, use_linear)
-        local duration = options.shutdown_fade_duration or 0.15
-        kill_fade()
-
-        if duration <= 0 then
-            bl_write(target, use_linear)
-            return
-        end
-
-        local start = panel_start_value(use_linear)
-        if start == nil then
-            bl_write(target, use_linear)
-            return
-        end
-        local steps = 8
-        local step_us = math.max(1, math.floor(duration * 1000000 / (steps - 1)))
-        for i = 1, steps do
-            bl_write(start + (target - start) * (i / steps), use_linear)
-            if i < steps then sleep_us(step_us) end
-        end
-    end
-
     local function bl_get_target()
         if is_hdr_video() then
             if hdr_owner_enabled() then
                 return true, "hdr"
             end
-            return options.hdr_linear, "hdr"
-        elseif mp.get_property_bool("inverse-tone-mapping", false) then
-            return bl_current_invtm, "inv_tm"
-        elseif options.jump_to_sdr_on_start then
-            return bl_current_sdr, "sdr"
+            if options.hdr_linear then
+                return options.hdr_linear, "hdr"
+            end
+            return nil, "desktop"
+        elseif hdr_owner_enabled() then
+            return true, "sdr"
+        elseif options.sdr_linear then
+            return options.sdr_linear, "sdr"
         end
         return nil, "desktop"
     end
@@ -482,9 +406,6 @@ local function create_brightness_controller()
 
     local function bl_restore(mode)
         local from = bl_state
-        if from == "sdr" and options.remember_sdr_adjustments then
-            bl_current_sdr = get_linear_brightness() or bl_current_sdr
-        end
         if from == "hdr" and bl_last_use_linear then
             notify_hdr_owner_leave()
         end
@@ -498,18 +419,14 @@ local function create_brightness_controller()
         end
 
         if target then
-            if mode == "blocking_fade" then
-                bl_set_blocking(target, use_linear)
-            else
-                bl_set(target, mode == "async_fade", use_linear)
-            end
+            bl_set(target, mode == "async_fade", use_linear)
         end
         bl_last_use_linear = false
         bl_state = nil
     end
 
     local function enter_state(target, state)
-        if state == "hdr" then
+        if target == true then
             apply_hdr_target(target, false)
         else
             bl_set(target, false, true)
@@ -544,14 +461,11 @@ local function create_brightness_controller()
             end
             enter_state(target, target_state)
         elseif bl_state ~= target_state then
-            if bl_state == "sdr" and options.remember_sdr_adjustments then
-                bl_current_sdr = get_linear_brightness() or bl_current_sdr
-            end
             if bl_state == "hdr" and bl_last_use_linear then
                 notify_hdr_owner_leave()
             end
             enter_state(target, target_state)
-        elseif target_state == "hdr" and target ~= true then
+        elseif target == true or target_state == "hdr" then
             apply_hdr_target(target, false)
         end
     end
@@ -576,36 +490,29 @@ local function create_brightness_controller()
 
     function M.on_options_updated(list)
         if not list then return end
-        if list["sdr_linear"] then
-            bl_current_sdr = options.sdr_linear
-            if bl_state == "sdr" and not options.remember_sdr_adjustments then
-                bl_set(bl_current_sdr, false, true)
-            end
-        end
-        if list["inv_tm_linear"] then
-            bl_current_invtm = options.inv_tm_linear
-            if bl_state == "inv_tm" then
-                bl_set(bl_current_invtm, false, true)
+        if list["sdr_linear"] and not hdr_owner_enabled() then
+            if bl_state == "sdr" and options.sdr_linear then
+                bl_set(options.sdr_linear, false, true)
             end
         end
         if list["hdr_linear"] and not hdr_owner_enabled() then
-            if bl_state == "hdr" then
+            if bl_state == "hdr" and options.hdr_linear then
                 bl_set(options.hdr_linear, false, true)
             end
         end
     end
 
     function M.on_shutdown()
-        bl_restore(options.shutdown_fade and "blocking_fade" or "instant")
+        bl_restore("instant")
     end
 
     function M.get_state()
         return string.format(
-            "state=%s desktop_saved=%s desktop=%.3f desktop_lin=%.3f sdr=%.3f invtm=%.3f hdr=%.3f owner=%s",
+            "state=%s desktop_saved=%s desktop=%.3f desktop_lin=%.3f sdr=%.3f hdr=%.3f owner=%s",
             tostring(bl_state),
             tostring(bl_desktop ~= nil),
             bl_desktop or 0.0, bl_desktop_lin or 0.0,
-            bl_current_sdr, bl_current_invtm, options.hdr_linear,
+            options.sdr_linear or 0.0, options.hdr_linear or 0.0,
             tostring(hdr_owner_enabled()))
     end
 
@@ -618,7 +525,7 @@ ctx.msg                         = msg
 ctx.ffi                         = ffi
 ctx.get_display_peak_nits       = get_display_peak_nits
 ctx.get_static_hdr_linear       = function() return options.hdr_linear end
-ctx.pq_to_nits                  = pq_to_nits
+ctx.get_static_sdr_linear       = function() return options.sdr_linear end
 ctx.is_hdr_video                = is_hdr_video
 ctx.is_window_active            = is_window_active
 ctx.get_linear_brightness       = get_linear_brightness
@@ -646,7 +553,6 @@ local function window_changed()
 end
 
 mp.observe_property("video-params",         "native", fan_out)
-mp.observe_property("inverse-tone-mapping", "bool",   fan_out)
 mp.observe_property("vo-configured",        "bool",   window_changed)
 mp.observe_property("focused",              "bool",   window_changed)
 mp.observe_property("idle-active",          "bool",   function(_, v)
@@ -751,8 +657,8 @@ if cabc then
         { "toggle-cabc-hud",           "Alt+b", cabc.toggle_hud },
         { "toggle-cabc-gain",          "Ctrl+g", cabc.toggle_gain },
         { "cabc-toggle-highlights",    "Alt+h", cabc.toggle_highlight_mode },
+        { "cabc-toggle-live-buffer",   "Alt+l", cabc.toggle_live_buffer },
         { "cabc-export-metadata",      "Alt+x", function() cabc.trigger_export(false) end },
-        { "cabc-export-detailed",      "Alt+X", function() cabc.trigger_export(false, "ffmpeg") end },
     }
     for _, b in ipairs(bindings) do
         local name, key, fn = b[1], b[2], b[3]

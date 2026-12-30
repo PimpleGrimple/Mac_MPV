@@ -3172,7 +3172,7 @@ function window_controls()
         ne.eventresponder['mbtn_left_up'] =
             function()
                 if state.fullscreen then
-                    mp.commandv('cycle', 'fullscreen')
+                    if mp.get_property_native('user-data/native-res') then mp.commandv('script-message', 'native-res-fs-toggle') else mp.commandv('cycle', 'fullscreen') end
                 else
                     mp.commandv('cycle', 'window-maximized')
                 end
@@ -4295,7 +4295,7 @@ local function osc_init()
     ne.content = function() return state.fullscreen and icons.fullscreen_exit or icons.fullscreen end
     ne.visible = (osc_param.playresx >= 250)
     ne.eventresponder['mbtn_left_up'] =
-        function() mp.commandv('cycle', 'fullscreen') end
+        function() if mp.get_property_native('user-data/native-res') then mp.commandv('script-message', 'native-res-fs-toggle') else mp.commandv('cycle', 'fullscreen') end end
 
     --tog_loop
     ne = new_element('tog_loop', 'button')

@@ -1,9 +1,14 @@
 --[[
     subtitles / main.lua  (config: script-opts/subtitles.conf)
 
-    q      first good hit (saved file, then providers in order)    Q      type the search
-    Alt+q  pick from every provider's results                      Alt+Q  type, then pick
-    Ctrl+q debug view on/off
+    Keys are set in input.conf, as script-binding subtitles/<name>:
+    smart-dl-primary   first good hit (saved file, then providers in order)
+    smart-dl-primary-manual   type the search
+    sub-picker         pick from every provider's results
+    sub-picker-manual  type, then pick
+    debug view: debug_osd=yes in subtitles.conf
+
+    selection.lua picks among the tracks a file already has, using slang and the audio language.
 
     A provider is a file next to this one returning:
         name                     used in the `providers` option
@@ -28,8 +33,36 @@ local opts = {
     ask_on_fail         = false,     -- prompt for a title when a search fails
     debug_osd           = false,
     python              = "~/.local/pipx/venvs/subliminal/bin/python",
+    -- track selection (selection.lua); needs slang set in mpv.conf
+    selection        = true,
+    -- Full subtitle matching (when audio language differs from subtitle language).
+    -- Earlier keywords have higher priority.
+    priority_keywords = "dialogue,full,complete",
+    reject_keywords   = "signs,songs,commentary",
+
+    -- Signs / forced subtitle matching (when audio matches subtitle language).
+    -- Earlier keywords have higher priority; the track.forced flag takes precedence.
+    forced_keywords   = "signs,songs,forced,s&s",
+    forced_reject_keywords = "commentary",
+
+    -- Adapt subtitle selection to the active audio language.
+    audio_aware = true,
+
+    -- 'no' = turn subs off; 'full' = fall back to full dialogue; 'keep' = leave sid unchanged.
+    fallback_on_matching_audio = "no",
+
+    -- Re-select subtitles when the active audio track changes.
+    observe_audio_switches = true,
+
+    -- Stop automatic changes after the user manually selects a subtitle.
+    -- The protection resets for each newly loaded file. Selecting sid=auto resumes it.
+    respect_manual_selection = true,
+
+    -- Infer a language for external subtitle tracks when mpv provides no lang metadata.
+    infer_external_lang = true,
 }
 require("mp.options").read_options(opts)
+local lang = require("lang")
 
 local core = { opts = opts, dir = dir }
 local generation, job, handles = 0, 0, {}
@@ -54,19 +87,8 @@ end
 ------------------------------------------------------------------
 -- Paths and languages
 ------------------------------------------------------------------
-local two = { eng = "en", jpn = "ja", spa = "es", fre = "fr", fra = "fr", ger = "de", deu = "de",
-    ita = "it", kor = "ko", chi = "zh", zho = "zh", ara = "ar", rus = "ru", por = "pt", hin = "hi",
-    tur = "tr", english = "en", japanese = "ja", spanish = "es", french = "fr" }
-local names = { en = "English", ja = "Japanese", es = "Spanish", fr = "French", de = "German",
-    it = "Italian", ko = "Korean", zh = "Chinese", ar = "Arabic", ru = "Russian", pt = "Portuguese" }
-
-function core.lang2(code)
-    if not code then return nil end
-    code = code:lower():match("^%a+")
-    if not code or code == "und" then return nil end
-    return two[code] or (#code == 2 and code) or nil
-end
-local function lang_name(code) return names[code] or code:upper() end
+core.lang2 = lang.code
+local lang_name = lang.name
 
 function core.nonempty(s) return (type(s) == "string" and s:match("%S")) and s or nil end
 function core.sanitize(name)
@@ -171,6 +193,8 @@ for name in opts.providers:gmatch("[%w_]+") do
 end
 core.lyrics = require("lyrics")
 core.lyrics.setup(core)
+local selection = require("selection")
+selection.setup(core)
 
 local function load_sub(path, label, lang, flag)
     for _, t in ipairs(mp.get_property_native("track-list", {})) do
@@ -331,11 +355,11 @@ end
 
 -- "Title;fr" searches in French; ";es" alone re-searches the current file in Spanish
 local function split_lang(query)
-    if not query then return nil, "en" end
+    if not query then return nil, lang.wanted() end
     local q, code = query:match("^(.-)%s*;%s*(%a+)%s*$")
-    local lang = code and core.lang2(code)
-    if not lang then return query, "en" end
-    return core.nonempty(q), lang
+    local picked = code and core.lang2(code)
+    if not picked then return query, lang.wanted() end
+    return core.nonempty(q), picked
 end
 
 run_query = function(text, picking)
@@ -356,10 +380,8 @@ mp.register_event("file-loaded", function()
     if not opts.auto_download then return end
     auto_timer = mp.add_timeout(0, function()
         if not has_video() then return end
-        for _, t in ipairs(mp.get_property_native("track-list", {})) do
-            if t.type == "sub" and core.lang2(t.lang) == "en" then return end
-        end
-        fetch(nil, "en", false)
+        local want = lang.wanted()
+        if not selection.satisfied(want) then fetch(nil, want, false) end
     end)
 end)
 mp.register_event("shutdown", function()
@@ -367,15 +389,11 @@ mp.register_event("shutdown", function()
     utils.subprocess({ args = { "rm", "-rf", tmp_dir }, playback_only = false })
 end)
 
-mp.add_key_binding("q", "smart-dl-primary", function() run_query(nil, false) end)
-mp.add_key_binding("Q", "smart-dl-primary-manual", function()
+mp.add_key_binding(nil, "smart-dl-primary", function() run_query(nil, false) end)
+mp.add_key_binding(nil, "smart-dl-primary-manual", function()
     prompt(mp.get_property("filename"), function(text) run_query(text, false) end)
 end)
-mp.add_key_binding("Alt+q", "sub-picker", function() run_query(nil, true) end)
-mp.add_key_binding("Alt+Q", "sub-picker-manual", function()
+mp.add_key_binding(nil, "sub-picker", function() run_query(nil, true) end)
+mp.add_key_binding(nil, "sub-picker-manual", function()
     prompt(mp.get_property("filename"), function(text) run_query(text, true) end)
-end)
-mp.add_key_binding("Ctrl+q", "sub-debug", function()
-    opts.debug_osd = not opts.debug_osd
-    mp.osd_message("Subtitle debug view " .. (opts.debug_osd and "on" or "off"))
 end)

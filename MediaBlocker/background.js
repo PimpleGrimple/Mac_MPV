@@ -778,6 +778,12 @@ function isHardBlockableVideoUrl(url) {
   try { return VIDEO_PATH_RE.test(new URL(url).pathname); } catch (e) { return false; }
 }
 
+const SUBTITLE_PATH_RE = /\.(vtt|srt|ass|ssa|ttml|ttml2|sbv|dfxp)(\?|#|$)/i;
+function isSubtitleUrl(url) {
+  if (!url) return false;
+  return SUBTITLE_PATH_RE.test(url);
+}
+
 function isSegmentUrl(url) {
   if (!url) return false;
   const u = url.toLowerCase();
@@ -801,6 +807,18 @@ function isVideoContentType(ct) {
   if (!ct) return false;
   const lower = ct.toLowerCase();
   return lower.includes('video/') || lower.includes('audio/');
+}
+
+function isSubtitleContentType(ct) {
+  if (!ct) return false;
+  const lower = ct.toLowerCase();
+  return lower.includes('text/vtt') ||
+         lower.includes('application/x-subrip') ||
+         lower.includes('application/ttml+xml') ||
+         lower.includes('text/x-ssa') ||
+         lower.includes('text/x-ass') ||
+         lower.includes('application/x-ssa') ||
+         lower.includes('application/x-ass');
 }
 
 function manifestType(_url) {
@@ -836,6 +854,13 @@ chrome.webRequest.onBeforeRequest.addListener(
           ref: bestReferer(details)
         });
       }
+    } else if (isSubtitleUrl(url)) {
+      sendCapture(details.tabId, {
+        __mbCapture: true,
+        type: 'subtitle',
+        url: originalUrl(details),
+        ref: bestReferer(details)
+      });
     }
   },
   { urls: ['<all_urls>'] }
@@ -850,6 +875,15 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 
     const url = details.url;
     if (!isCandidateUrl(url)) return;
+    if (isSubtitleUrl(url)) {
+      sendCapture(details.tabId, {
+        __mbCapture: true,
+        type: 'subtitle',
+        url: originalUrl(details),
+        ref: bestReferer(details)
+      });
+      return;
+    }
     if (!isManifestUrl(url) && !isHardBlockableVideoUrl(url)) return;
 
     noteManifestDirectory(details, isManifestUrl(url));
@@ -900,6 +934,15 @@ chrome.webRequest.onHeadersReceived.addListener(
     // Capture pipeline — skips segments. Reports the originally requested URL.
     const reported = originalUrl(details);
     if (!isCandidateUrl(reported)) return;
+    if (isSubtitleContentType(contentType) || isSubtitleUrl(reported)) {
+      sendCapture(details.tabId, {
+        __mbCapture: true,
+        type: 'subtitle',
+        url: reported,
+        ref: bestReferer(details)
+      });
+      return;
+    }
     if (!isManifestCt && !isVideoCt) return;
 
     const type = manifestType(reported);

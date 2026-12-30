@@ -1,0 +1,13 @@
+diff --git a/video/out/mac/common.swift b/video/out/mac/common.swift
+--- a/video/out/mac/common.swift
++++ b/video/out/mac/common.swift
+@@ -545,6 +545,9 @@ class Common: NSObject {
+                     DispatchQueue.main.async {
+                         let (_, wr, forcePosition) = self.getInitProperties(vo)
+                         forcePosition ? self.window?.updateFrame(wr) : self.window?.updateSize(wr.size)
++                        // getInitProperties() leaves the windowed size in vo->dwidth/dheight.
++                        // In fullscreen the window does not change, so ask for a resize.
++                        self.flagEvents(VO_EVENT_RESIZE)
+                     }
+                 default:
+                     break
