@@ -22,10 +22,12 @@ cache/
 *.log
 /tmp/
 
-# VapourSynth (track scripts, binaries, presets, dylibs, pip plugins, symlinks, and online setup.sh;
-# ignore models and Python venv)
+# VapourSynth (track scripts, binaries, presets, dylibs, pip plugins, and online setup.sh;
+# ignore models, Python venv, and symlinks recreated by setup.sh)
 VapourSynth/models/
 VapourSynth/venv/
+VapourSynth/plugins/models
+VapourSynth/plugins/libvulkan.1.4.341.dylib
 
 # IDE & Editor
 .vscode/

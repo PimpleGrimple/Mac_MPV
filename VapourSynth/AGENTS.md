@@ -119,8 +119,8 @@ core.placebo.Shader() / hdr_analyse.py
 ## 6. `setup.sh`, Git Tracking & Repo Rules
 
 ### `.gitignore` scope
-- **Inside `VapourSynth/` (ignored):** `models/`, `venv/`.
-- **Inside `VapourSynth/` (tracked):** `bin/`, `lib/` (incl. `lib/pip/`), `plugins/` (incl. `plugins/pip/`, `plugins/models -> ../models`, and `plugins/libvulkan.1.4.341.dylib -> ../lib/libvulkan.dylib`), `presets/`, `scripts/`, `setup.sh`, `uninstall.sh.zip`, `README.md`, `AGENTS.md`.
+- **Inside `VapourSynth/` (ignored):** `models/`, `venv/`, `plugins/models`, `plugins/libvulkan.1.4.341.dylib`.
+- **Inside `VapourSynth/` (tracked):** `bin/`, `lib/` (incl. `lib/pip/`), `plugins/` (incl. `plugins/pip/`), `presets/`, `scripts/`, `setup.sh`, `uninstall.sh.zip`, `README.md`, `AGENTS.md`.
 - **Inside `../archive/` (tracked):** **Only** `archive/build-mpv-custom.sh` and `archive/patches/`. Everything else (including `archive/vapoursynth/collect-bundle*.sh`) is ignored via `archive/*`.
 
 ### `setup.sh` caveat
