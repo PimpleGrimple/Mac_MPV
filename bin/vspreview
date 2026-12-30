@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# vspreview launcher wrapper
+set -euo pipefail
+
+BUNDLE="${VAPOURSYNTH_BUNDLE:-$HOME/.config/mpv/VapourSynth}"
+PY_VER=$(ls -1 "$BUNDLE/venv/lib/" 2>/dev/null | grep -E '^python3\.[0-9]+$' | head -1 || true)
+VS_PKG="$BUNDLE/venv/lib/${PY_VER:-python3}/site-packages/vapoursynth"
+export DYLD_LIBRARY_PATH="$VS_PKG:$BUNDLE/lib:${DYLD_LIBRARY_PATH:-}"
+export VK_ICD_FILENAMES="$BUNDLE/scripts/MoltenVK_icd.json"
+export PYTHONPATH="$BUNDLE/scripts:${PYTHONPATH:-}"
+
+exec "$BUNDLE/venv/bin/vspreview" "$@"

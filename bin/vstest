@@ -1,0 +1,867 @@
+#!/usr/bin/env bash
+# vstest — comprehensive VapourSynth bundle diagnostic and test tool
+#
+# Usage: vstest [--quick] [--no-ai] [--keep] [-h]
+#
+#   (default)  everything: environment, bundle layout / de-duplication, python
+#              modules, plugin loading, filter smoke tests, vsdetect, vsprocess
+#              dry-runs (script generation + graph construction), real vsprocess
+#              encodes, and AI model inference (CoreML / ONNX Runtime)
+#   --quick    skip real encodes and all AI inference (about a minute)
+#   --no-ai    skip AI model inference and the AI encode test
+#   --keep     keep the temp directory (sources, outputs, logs) for debugging
+
+set -euo pipefail
+
+QUICK=0; NO_AI=0; KEEP=0
+for _a in "$@"; do
+    case "$_a" in
+        --quick) QUICK=1; NO_AI=1 ;;
+        --no-ai) NO_AI=1 ;;
+        --keep)  KEEP=1 ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "vstest: unknown option: $_a (try --help)" >&2; exit 2 ;;
+    esac
+done
+
+TESTDIR="$(mktemp -d /tmp/vstest.XXXXXX)"
+if [ "$KEEP" -eq 1 ]; then
+    trap 'echo "  (kept: $TESTDIR)"' EXIT
+else
+    trap 'rm -rf "$TESTDIR"' EXIT
+fi
+
+OK=0; FAIL=0; WARN=0; EXIT_CRASHES=0
+P() { printf '  \033[32m✓\033[0m %s\n' "$*"; ((OK++))  || true; }
+F() { printf '  \033[31m✗\033[0m %s\n' "$*"; ((FAIL++)) || true; }
+W() { printf '  \033[33m!\033[0m %s\n' "$*"; ((WARN++)) || true; }
+INFO() { printf '    \033[34mℹ\033[0m %s\n' "$*"; }
+SEC() {
+    local pad=$((72 - ${#1})) i
+    [ "$pad" -lt 3 ] && pad=3
+    printf '\n\033[1m── %s ' "$1"
+    for ((i = 0; i < pad; i++)); do printf '─'; done
+    printf '\033[0m\n'
+}
+
+printf '\n'
+printf '  \033[1;36m═════════════════════════════════════════════════════════════════════════\033[0m\n'
+printf '  \033[1;36m  VapourSynth Bundle Diagnostic & Test Tool\033[0m\n'
+printf '  \033[1;36m═════════════════════════════════════════════════════════════════════════\033[0m\n'
+if [ "$QUICK" -eq 1 ]; then INFO "--quick: real encodes and AI inference are skipped"
+elif [ "$NO_AI" -eq 1 ]; then INFO "--no-ai: AI inference is skipped"; fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1. Environment
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Environment"
+
+BUNDLE="$HOME/.config/mpv/VapourSynth"
+PYTHON="$BUNDLE/venv/bin/python3"
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+VSDETECT="$BUNDLE/bin/vsdetect";   [ -x "$VSDETECT" ]   || VSDETECT="$SELF_DIR/vsdetect"
+VSPROCESS="$BUNDLE/bin/vsprocess"; [ -x "$VSPROCESS" ]  || VSPROCESS="$SELF_DIR/vsprocess"
+MPV_BIN="/Applications/mpv.app/Contents/MacOS/mpv"
+
+# Prepend venv VS package dir so libvapoursynth.4.dylib is shared between
+# the Python extension and VSScript (R82 requirement)
+_PY_VER=$(ls -1 "$BUNDLE/venv/lib/" 2>/dev/null | grep -E '^python3\.[0-9]+$' | head -1 || true)
+VS_PKG="$BUNDLE/venv/lib/${_PY_VER:-python3}/site-packages/vapoursynth"
+export DYLD_LIBRARY_PATH="$VS_PKG:$BUNDLE/lib:${DYLD_LIBRARY_PATH:-}"
+
+export VK_ICD_FILENAMES="$BUNDLE/scripts/MoltenVK_icd.json"
+export VK_DRIVER_FILES="$VK_ICD_FILENAMES"
+export VK_LOADER_ENABLE_PORTABILITY=1
+NNEDI3_WEIGHTS="$BUNDLE/models/nnedi3/nnedi3_weights.bin"
+export NNEDI3_WEIGHTS
+NNEDI3_SYSTEM_LINK="/usr/local/share/nnedi3/nnedi3_weights.bin"
+
+if [ "$(uname -m)" = "arm64" ]; then
+    P "Apple Silicon (arm64), macOS $(sw_vers -productVersion 2>/dev/null || echo '?')"
+else
+    W "not running on arm64 ($(uname -m)); the bundle is built for Apple Silicon"
+fi
+
+if [ -x "$PYTHON" ]; then
+    P "Python venv: $PYTHON ($("$PYTHON" --version 2>&1))"
+else
+    F "Python venv not found: $PYTHON (run setup.sh from VSBundle)"
+fi
+
+if CORE_VER=$("$PYTHON" -c 'import vapoursynth as vs; print([l for l in str(vs.core).splitlines() if l.strip().startswith("Core")][0].strip())' 2>/dev/null); then
+    P "vapoursynth python module available ($CORE_VER)"
+else
+    F "vapoursynth python module missing"
+fi
+
+printf 'import vapoursynth as vs\nvs.core.std.BlankClip(length=2).set_output()\n' > "$TESTDIR/trivial.vpy"
+VS_OUT=$("$PYTHON" -c "import sys; from vapoursynth import vspipe; sys.exit(vspipe())" "$TESTDIR/trivial.vpy" -i - 2>&1 || true)
+if printf '%s\n' "$VS_OUT" | grep -q 'Width'; then
+    P "vspipe via python module (the path vsprocess uses)"
+else
+    F "vspipe via python module failed"
+fi
+if [ -x "$VS_PKG/vspipe" ]; then
+    VS_OUT=$("$VS_PKG/vspipe" "$TESTDIR/trivial.vpy" -i - 2>&1 || true)
+    if printf '%s\n' "$VS_OUT" | grep -q 'Width'; then
+        P "vspipe binary: $VS_PKG/vspipe"
+    else
+        F "vspipe binary fails to run a trivial script: $VS_PKG/vspipe"
+    fi
+else
+    W "vspipe binary not found: $VS_PKG/vspipe"
+fi
+
+if [ -x "$VSDETECT" ]; then P "vsdetect: $VSDETECT"; else F "vsdetect not found/executable: $VSDETECT"; fi
+if [ -x "$VSPROCESS" ]; then P "vsprocess: $VSPROCESS"; else F "vsprocess not found/executable: $VSPROCESS"; fi
+
+if [ -x "$MPV_BIN" ]; then
+    MPV_VF=$("$MPV_BIN" --vf=help 2>&1 || true)
+    if printf '%s\n' "$MPV_VF" | grep -qi 'vapoursynth'; then
+        P "mpv has the VapourSynth bridge: $MPV_BIN"
+    else
+        F "mpv found but built without VapourSynth support: $MPV_BIN"
+    fi
+else
+    W "mpv.app not found at $MPV_BIN (live-preview tests skipped)"
+fi
+
+for bin in ffmpeg ffprobe mkvmerge; do
+    if command -v "$bin" >/dev/null 2>&1; then
+        P "$bin: $(command -v "$bin")"
+    else
+        F "$bin not found on PATH"
+    fi
+done
+
+if command -v ffmpeg >/dev/null 2>&1; then
+    ENC_LIST=$(ffmpeg -hide_banner -encoders 2>/dev/null || true)
+    has_enc() { printf '%s\n' "$ENC_LIST" | grep -qw "$1"; }
+    if has_enc libsvtav1; then
+        P "ffmpeg encoder libsvtav1 (vsprocess default)"
+    else
+        F "$(command -v ffmpeg) lacks libsvtav1 (vsprocess default encoder)"
+        for _ff in $(which -a ffmpeg 2>/dev/null | sort -u); do
+            if "$_ff" -hide_banner -encoders 2>/dev/null | grep -qw libsvtav1; then
+                INFO "$_ff has libsvtav1 — put its directory first on PATH"
+            fi
+        done
+    fi
+    for e in libx264 libx265 prores_ks hevc_videotoolbox h264_videotoolbox prores_videotoolbox libopus flac aac; do
+        if has_enc "$e"; then P "ffmpeg encoder $e"; else W "ffmpeg encoder $e not available"; fi
+    done
+fi
+
+if [ -f "$VK_ICD_FILENAMES" ]; then
+    if [ -x "$PYTHON" ] && LIB_PATH=$("$PYTHON" -c "import json,os,sys; p=sys.argv[1]; lp=json.load(open(p))['ICD']['library_path']; print(lp if os.path.isabs(lp) else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(p)), lp)))" "$VK_ICD_FILENAMES" 2>/dev/null) && [ -n "$LIB_PATH" ]; then
+        if [ -f "$LIB_PATH" ]; then
+            P "Vulkan ICD: $VK_ICD_FILENAMES -> $LIB_PATH"
+        else
+            F "Vulkan ICD library_path points to missing file: $LIB_PATH"
+        fi
+    else
+        F "Vulkan ICD json is malformed or unreadable: $VK_ICD_FILENAMES"
+    fi
+else
+    W "Vulkan ICD json not found: $VK_ICD_FILENAMES (placebo/GPU passes will fail)"
+fi
+
+if [ -f "$NNEDI3_WEIGHTS" ]; then
+    P "nnedi3 weights (bundle copy): $NNEDI3_WEIGHTS"
+else
+    W "nnedi3 weights missing: $NNEDI3_WEIGHTS"
+fi
+
+if [ -f "$NNEDI3_SYSTEM_LINK" ]; then
+    P "nnedi3 system symlink: $NNEDI3_SYSTEM_LINK"
+else
+    W "nnedi3 system symlink missing: $NNEDI3_SYSTEM_LINK"
+    INFO "The nnedi3 plugin reads this exact path directly (not \$NNEDI3_WEIGHTS)."
+    INFO "Fix: sudo mkdir -p /usr/local/share/nnedi3 && sudo ln -sf \"$NNEDI3_WEIGHTS\" \"$NNEDI3_SYSTEM_LINK\""
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2. Bundle layout & de-duplication
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Bundle layout & de-duplication"
+
+for d in bin lib plugins presets scripts models venv; do
+    if [ -d "$BUNDLE/$d" ]; then P "dir: $d/"; else F "missing dir: $BUNDLE/$d"; fi
+done
+for f in vsload havsfunc mvsfunc vsmlrt adjust; do
+    if [ -f "$BUNDLE/scripts/$f.py" ]; then P "script: scripts/$f.py"; else F "missing: $BUNDLE/scripts/$f.py"; fi
+done
+for f in vsprocess vsdetect vspreview; do
+    if [ -x "$BUNDLE/bin/$f" ]; then P "executable: bin/$f"; else F "not executable / missing: $BUNDLE/bin/$f"; fi
+done
+for m in ArtCNN RealESRGANv2 cugan dpir nnedi3 scunet; do
+    if [ -d "$BUNDLE/models/$m" ] && [ -n "$(ls -A "$BUNDLE/models/$m" 2>/dev/null)" ]; then
+        P "models/$m ($(ls "$BUNDLE/models/$m" | wc -l | tr -d ' ') files)"
+    else
+        W "models/$m is missing or empty"
+    fi
+done
+
+check_link() {  # path label severity(1=fail,0=warn)
+    local p="$1" label="$2" sev="$3"
+    if [ -L "$p" ] && [ -e "$p" ]; then
+        P "$label -> $(readlink "$p")"
+    elif [ -L "$p" ]; then
+        F "$label is a BROKEN symlink -> $(readlink "$p")"
+    elif [ -e "$p" ]; then
+        W "$label exists but is not a symlink: $p"
+    elif [ "$sev" = "1" ]; then
+        F "$label missing: $p"
+    else
+        W "$label missing: $p"
+    fi
+}
+check_link "$BUNDLE/plugins/models" "plugins/models link" 1
+if [ -d "$BUNDLE/plugins/pip" ] && [ ! -L "$BUNDLE/plugins/pip" ]; then
+    P "plugins/pip directory (backed up outside venv)"
+else
+    check_link "$BUNDLE/plugins/pip" "plugins/pip link" 0
+fi
+
+VENV_WEIGHTS="$VS_PKG/plugins/nnedi3_weights.bin"
+if [ -L "$VENV_WEIGHTS" ] && [ -e "$VENV_WEIGHTS" ]; then
+    P "znedi3 weights in the venv are a link -> $(readlink "$VENV_WEIGHTS")"
+elif [ -L "$VENV_WEIGHTS" ]; then
+    F "znedi3 weights link in the venv is BROKEN -> $(readlink "$VENV_WEIGHTS")"
+elif [ -f "$VENV_WEIGHTS" ]; then
+    if cmp -s "$VENV_WEIGHTS" "$NNEDI3_WEIGHTS" 2>/dev/null; then
+        W "znedi3 weights in the venv are a 13 MB duplicate of models/nnedi3/ (replace with a symlink)"
+    else
+        W "znedi3 weights in the venv differ from models/nnedi3/nnedi3_weights.bin"
+    fi
+else
+    W "znedi3 weights not found in the venv: $VENV_WEIGHTS"
+fi
+
+for lib in "libvapoursynth.4.dylib:libvapoursynth.4.dylib" "libvapoursynthfilters.dylib:libvapoursynthfilters.dylib" "libvsscript.dylib:libvsscript.dylib"; do
+    a="$BUNDLE/lib/${lib%%:*}"; b="$VS_PKG/${lib##*:}"
+    if [ -f "$a" ] && [ -f "$b" ]; then
+        if cmp -s "$a" "$b"; then
+            P "lib/${lib%%:*} is identical to the venv's ${lib##*:}"
+        else
+            W "lib/${lib%%:*} differs from the venv's ${lib##*:} (two different VapourSynth core builds)"
+        fi
+    fi
+done
+
+DUP_SHA=$( { find "$BUNDLE/plugins" -maxdepth 1 -name '*.dylib' -print
+             find -L "$VS_PKG/plugins" -name '*.dylib' -print 2>/dev/null; } \
+           | xargs shasum -a 1 2>/dev/null | sort \
+           | awk '{c[$1]++; f[$1]=f[$1] " " $2} END {for (h in c) if (c[h] > 1) print f[h]}' || true)
+DUP_NAME=$( { find "$BUNDLE/plugins" -maxdepth 1 -name '*.dylib' -exec basename {} \;
+              find -L "$VS_PKG/plugins" -name '*.dylib' -exec basename {} \; 2>/dev/null; } \
+            | sort | uniq -d || true)
+if [ -z "$DUP_SHA" ] && [ -z "$DUP_NAME" ]; then
+    P "no plugin appears twice (plugins/ vs venv wheels)"
+else
+    [ -n "$DUP_SHA" ]  && while IFS= read -r l; do W "byte-identical plugin binaries:$l"; done <<< "$DUP_SHA"
+    [ -n "$DUP_NAME" ] && while IFS= read -r l; do W "same plugin file name in plugins/ and the venv: $l"; done <<< "$DUP_NAME"
+fi
+
+BROKEN=$(find "$BUNDLE/plugins" "$BUNDLE/lib" "$BUNDLE/models" "$BUNDLE/bin" "$BUNDLE/scripts" "$BUNDLE/presets" \
+              -maxdepth 4 -type l ! -exec test -e {} \; -print 2>/dev/null || true)
+if [ -z "$BROKEN" ]; then
+    P "no broken symlinks in bin/ lib/ models/ plugins/ presets/ scripts/"
+else
+    while IFS= read -r l; do F "broken symlink: $l -> $(readlink "$l")"; done <<< "$BROKEN"
+fi
+
+N_DYLIB=0; BAD_ARCH=""; HB_FILES=""; HB_N=0
+for f in "$BUNDLE"/plugins/*.dylib "$BUNDLE"/lib/*.dylib; do
+    [ -f "$f" ] || continue
+    N_DYLIB=$((N_DYLIB + 1))
+    a=$(lipo -archs "$f" 2>/dev/null || echo unknown)
+    case "$a" in *arm64*) ;; *) BAD_ARCH="$BAD_ARCH $(basename "$f"):$a" ;; esac
+    _id=$(otool -D "$f" 2>/dev/null | tail -1 || true)
+    _deps=$(otool -L "$f" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -vxF "$_id" || true)
+    if printf '%s\n' "$_deps" | grep -qE '^(/opt/homebrew|/usr/local)'; then
+        HB_N=$((HB_N + 1)); HB_FILES="$HB_FILES $(basename "$f")"
+    fi
+done
+if [ -z "$BAD_ARCH" ]; then
+    P "all $N_DYLIB dylibs in plugins/ and lib/ contain arm64"
+else
+    F "non-arm64 dylibs:$BAD_ARCH"
+fi
+if [ "$HB_N" -eq 0 ]; then
+    P "no dylib links to a Homebrew absolute path (bundle is portable)"
+else
+    W "$HB_N dylibs link to Homebrew absolute paths (bundle only works where Homebrew has them):"
+    INFO "$(printf '%s\n' $HB_FILES | head -8 | tr '\n' ' ')$([ "$HB_N" -gt 8 ] && echo '...')"
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Python test helpers (each test script runs in its own process so that a
+# crash in a native plugin is reported instead of killing the whole run)
+# ══════════════════════════════════════════════════════════════════════════════
+cat > "$TESTDIR/vst_common.py" <<'PYEOF'
+import sys, time
+
+def emit(tag, msg=""):
+    print(f"{tag}|{msg}", flush=True)
+
+def first_line(e):
+    s = str(e).strip().splitlines()
+    return (s[0] if s else type(e).__name__)[:220]
+
+def check(name, fn, frames=3):
+    """Build a clip with fn(), render a few frames, report PASS/FAIL."""
+    t = time.time()
+    try:
+        r = fn()
+        extra = ""
+        if r is not None and hasattr(r, "num_frames"):
+            for i in range(min(frames, r.num_frames)):
+                r.get_frame(i)
+            f = r.format
+            extra = f" -> {r.width}x{r.height} {f.name if f else 'variable'}"
+        emit("PASS", f"{name}{extra} ({time.time() - t:.1f}s)")
+        return r
+    except Exception as e:
+        emit("FAIL", f"{name}: {first_line(e)}")
+        return None
+
+def load_plugins():
+    import vapoursynth as vs
+    import vsload
+    core = vs.core
+    n = vsload.load(core)
+    return core, n
+PYEOF
+
+cat > "$TESTDIR/t_modules.py" <<'PYEOF'
+# argv: load|noload  module[:required] ...
+import sys, importlib
+import vst_common as T
+mode = sys.argv[1]
+if mode == "load":
+    core, n = T.load_plugins()
+for spec in sys.argv[2:]:
+    name, _, req = spec.partition(":")
+    try:
+        importlib.import_module(name)
+        T.emit("PASS", f"import {name}")
+    except Exception as e:
+        T.emit("FAIL" if req != "0" else "WARN", f"import {name}: {T.first_line(e)}")
+T.emit("DONE")
+PYEOF
+
+cat > "$TESTDIR/t_plugins.py" <<'PYEOF'
+# argv: bundle
+import glob, io, os, sys, contextlib
+import vst_common as T
+import vapoursynth as vs
+import vsload
+core = vs.core
+bundle = sys.argv[1]
+pdir = os.path.join(bundle, "plugins")
+
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    n = vsload.load(core)
+expected = [f for f in sorted(os.listdir(pdir)) if f.endswith(".dylib") and f not in vsload._DEPS]
+venv_pattern = os.path.join(bundle, "venv", "lib", "python*", "site-packages", "vapoursynth", "plugins", "**", "*.dylib")
+expected += [os.path.basename(p) for p in sorted(glob.glob(venv_pattern, recursive=True)) if os.path.basename(p) not in vsload._DEPS]
+problems = 0
+for line in buf.getvalue().splitlines():
+    if "could not load" in line or "WARNING" in line:
+        problems += 1
+        T.emit("FAIL", line.replace("vsload: ", "")[:230])
+if problems == 0 and n == len(expected):
+    T.emit("PASS", f"vsload: all {n} plugin dylibs loaded")
+elif problems == 0:
+    T.emit("WARN", f"vsload reported {n} loaded, {len(expected)} dylibs expected")
+
+REQUIRED = """adg akarin analog bilateral bm3d bs bwdif cas cnr2 colorbars ctmf curve dctf deblock
+decross dedot dfttest dgm edgemasks eedi2 eedi3m fb fft3dfilter fh flux fmtc frfun7 grain hist
+hqdn3d minideen misc motionmask msmoosh mv mvu ncnn nnedi3 noise noisegen ort qr resize rgvs
+sangnom ssiq std svp1 svp2 tbilateral tcanny tcomb tdm tedgemask text timecube tivtc tmedian
+tonemap ttmpsm vivtc vmaf vszip warp znedi3 zsmooth""".split()
+present = {p.namespace for p in core.plugins()}
+missing = [ns for ns in REQUIRED if ns not in present]
+if missing:
+    T.emit("FAIL", f"missing plugin namespaces: {' '.join(missing)}")
+else:
+    T.emit("PASS", f"all {len(REQUIRED)} required plugin namespaces present ({len(present)} total)")
+extra = sorted(present - set(REQUIRED))
+if extra:
+    T.emit("INFO", f"namespaces not in vstest's required list: {' '.join(extra)}")
+
+for d in sorted(vsload._DEPS):
+    if os.path.exists(os.path.join(pdir, d)):
+        pass
+    else:
+        T.emit("WARN", f"dependency dylib listed in vsload._DEPS is missing from plugins/: {d}")
+
+try:
+    v = core.ort.Version()
+    T.emit("PASS", f"ort: ONNX Runtime {v['onnx_version'].decode()}")
+except Exception as e:
+    T.emit("FAIL", f"ort.Version(): {T.first_line(e)}")
+try:
+    v = dict(core.ncnn.Version())
+    T.emit("PASS", "ncnn: " + ", ".join(f"{k}={x.decode() if isinstance(x, bytes) else x}" for k, x in v.items())[:120])
+except Exception as e:
+    T.emit("FAIL", f"ncnn.Version(): {T.first_line(e)}")
+T.emit("DONE")
+PYEOF
+
+cat > "$TESTDIR/t_autoload.py" <<'PYEOF'
+# No vsload here: checks that pip-installed plugins autoload from the venv.
+import vapoursynth as vs
+import vst_common as T
+core = vs.core
+want = ["akarin", "vszip", "znedi3", "zsmooth", "edgemasks", "mvu", "analog"]
+missing = [ns for ns in want if not hasattr(core, ns)]
+if missing:
+    T.emit("INFO", f"pip plugins loaded via vsload (autoload skipped without lib/plugins): {' '.join(missing)}")
+else:
+    T.emit("PASS", f"pip plugins autoload without vsload: {' '.join(want)}")
+T.emit("DONE")
+PYEOF
+
+cat > "$TESTDIR/t_idem.py" <<'PYEOF'
+# Calling vsload.load() twice on the same core, then using vsort.
+import vst_common as T
+import vsload
+core, n = T.load_plugins()
+T.emit("INFO", "calling vsload.load() a second time on the same core, then core.ort.Version()")
+n2 = vsload.load(core)
+core.ort.Version()
+T.emit("PASS", f"vsload.load() is safe to call twice on one core ({n} / {n2})")
+T.emit("DONE")
+PYEOF
+
+cat > "$TESTDIR/t_placebo.py" <<'PYEOF'
+# argv: bundle   (libvs_placebo is deliberately not loaded by vsload; load it by hand)
+import os, sys
+import vapoursynth as vs
+import vst_common as T
+core = vs.core
+bundle = sys.argv[1]
+try:
+    core.std.LoadPlugin(os.path.join(bundle, "plugins", "libvs_placebo.dylib"))
+    T.emit("PASS", "libvs_placebo.dylib loads standalone (core.placebo)")
+except Exception as e:
+    T.emit("FAIL", f"libvs_placebo.dylib: {T.first_line(e)}")
+    T.emit("DONE"); sys.exit(0)
+clip = core.std.BlankClip(format=vs.YUV444P16, width=128, height=128, length=3)
+T.check("placebo.Deband on the GPU (MoltenVK)", lambda: core.placebo.Deband(clip))
+T.emit("DONE")
+PYEOF
+
+cat > "$TESTDIR/t_smoke.py" <<'PYEOF'
+# argv: interlaced telecine progressive bsindex-cache-dir
+import os, sys
+import vst_common as T
+core, n = T.load_plugins()
+import vapoursynth as vs
+import havsfunc as haf
+
+IL, TC, PR, CACHE = sys.argv[1:5]
+os.makedirs(CACHE, exist_ok=True)
+
+def open_src(path, count=12):
+    c = core.bs.VideoSource(path, cachepath=CACHE)
+    return core.std.Trim(c, 0, min(c.num_frames, count) - 1)
+
+il = T.check("bs.VideoSource: 480i MPEG-2", lambda: open_src(IL))
+tc = T.check("bs.VideoSource: telecined MPEG-2", lambda: open_src(TC))
+pr = T.check("bs.VideoSource: progressive H.264", lambda: open_src(PR))
+
+def on(src, name, fn, frames=3):
+    if src is None:
+        T.emit("WARN", f"{name}: skipped (source failed to open)")
+        return None
+    return T.check(name, lambda: fn(src), frames)
+
+def p16(c):  return core.resize.Point(c, format=vs.YUV420P16)
+def rgbs(c): return core.resize.Bicubic(c, format=vs.RGBS, matrix_in_s="709")
+
+# ── format conversion / resizing / generic filters ────────────────────────────
+on(pr, "resize.Spline36 2x -> YUV420P16", lambda c: core.resize.Spline36(c, 1440, 960, format=vs.YUV420P16))
+on(pr, "resize.Bicubic -> RGBS (BT.709)", rgbs)
+on(pr, "fmtc.resample 2x", lambda c: core.fmtc.resample(c, 1440, 960, kernel="spline36"))
+on(pr, "std: Prewitt/Binarize/Maximum/Inflate/MaskedMerge",
+   lambda c: core.std.MaskedMerge(c, core.std.Invert(c),
+             core.std.Inflate(core.std.Maximum(core.std.Binarize(core.std.Prewitt(c, planes=0), 40, planes=0), planes=0), planes=0), planes=0))
+on(pr, "akarin.Expr", lambda c: core.akarin.Expr(c, "x 2 +"))
+on(pr, "vszip.PlaneAverage", lambda c: core.vszip.PlaneAverage(c, 0))
+on(pr, "misc.AverageFrames", lambda c: core.misc.AverageFrames(c, [1, 1, 1]))
+on(pr, "text.Text overlay", lambda c: core.text.Text(c, "vstest"))
+on(pr, "tonemap.Hable (RGBS)", lambda c: core.tonemap.Hable(rgbs(c)))
+on(pr, "cas.CAS", lambda c: core.cas.CAS(c))
+
+# ── denoise / deband / chroma ─────────────────────────────────────────────────
+on(pr, "vszip.Deband (vsprocess --deband settings)",
+   lambda c: core.vszip.Deband(p16(c), range=16, thr=64, sample_mode=7, thr1=48, thr2=32))
+on(pr, "zsmooth.CCD (chroma denoise, YUV)", lambda c: core.zsmooth.CCD(c))
+on(pr, "zsmooth.CCD (RGBS)", lambda c: core.zsmooth.CCD(rgbs(c)))
+on(pr, "zsmooth.SmartMedian", lambda c: core.zsmooth.SmartMedian(c))
+on(pr, "zsmooth.TTempSmooth", lambda c: core.zsmooth.TTempSmooth(c))
+on(pr, "dfttest.DFTTest (vsprocess --denoise)", lambda c: core.dfttest.DFTTest(c))
+on(pr, "cnr2.Cnr2 (vsprocess --cnr)", lambda c: core.cnr2.Cnr2(c))
+on(pr, "hqdn3d.Hqdn3d", lambda c: core.hqdn3d.Hqdn3d(c))
+on(pr, "fft3dfilter.FFT3DFilter", lambda c: core.fft3dfilter.FFT3DFilter(c, sigma=2))
+on(pr, "bilateral.Bilateral", lambda c: core.bilateral.Bilateral(c))
+on(pr, "ttmpsm.TTempSmooth", lambda c: core.ttmpsm.TTempSmooth(c))
+on(pr, "grain.Add", lambda c: core.grain.Add(c, var=1.0))
+on(pr, "tcanny.TCanny", lambda c: core.tcanny.TCanny(c, sigma=1.2))
+
+def bm3d_small(c):
+    s = core.std.CropAbs(c, 256, 160)
+    opp = core.bm3d.RGB2OPP(rgbs(s), 1)
+    return core.bm3d.OPP2RGB(core.bm3d.Basic(opp, sigma=[3, 3, 3], matrix=100), 1)
+on(pr, "bm3d: RGB2OPP -> Basic -> OPP2RGB (256x160 crop)", bm3d_small)
+
+def mv_degrain(c):
+    sup = core.mv.Super(c)
+    bv = core.mv.Analyse(sup, isb=True, blksize=16)
+    fv = core.mv.Analyse(sup, isb=False, blksize=16)
+    return core.mv.Degrain1(c, sup, bv, fv, thsad=400)
+on(pr, "mvtools: Super/Analyse/Degrain1", mv_degrain)
+
+def temporalfix(c):
+    import vs_temporalfix
+    return vs_temporalfix.classic(p16(c), strength=500, tr=2)
+on(pr, "vs_temporalfix.classic", temporalfix)
+
+# ── deinterlacing ─────────────────────────────────────────────────────────────
+on(il, "bwdif.Bwdif (double rate, TFF)", lambda c: core.bwdif.Bwdif(c, field=3))
+on(il, "nnedi3.nnedi3", lambda c: core.nnedi3.nnedi3(c, field=1))
+on(il, "znedi3.nnedi3 (needs the weights file)", lambda c: core.znedi3.nnedi3(c, field=1))
+on(il, "eedi3m.EEDI3", lambda c: core.eedi3m.EEDI3(c, field=1))
+on(il, "eedi2.EEDI2", lambda c: core.eedi2.EEDI2(c, field=1))
+on(il, "sangnom.SangNom", lambda c: core.sangnom.SangNom(c, order=1))
+on(il, "tdm.TDeintMod", lambda c: core.tdm.TDeintMod(c, order=1))
+on(il, "havsfunc.QTGMC (Fast)", lambda c: haf.QTGMC(c, Preset="Fast", TFF=True))
+on(il, "havsfunc.QTGMC (vsprocess NNEDI3 settings)",
+   lambda c: haf.QTGMC(c, Preset="Fast", TFF=True, NNSize=1, NNeurons=3, EdiQual=2))
+
+# ── inverse telecine ──────────────────────────────────────────────────────────
+on(tc, "vivtc.VFM + VDecimate", lambda c: core.vivtc.VDecimate(core.vivtc.VFM(c, order=1)))
+on(tc, "tivtc.TFM + TDecimate", lambda c: core.tivtc.TDecimate(core.tivtc.TFM(c, order=1)))
+T.emit("DONE")
+PYEOF
+
+cat > "$TESTDIR/t_ai.py" <<'PYEOF'
+# argv: model-key   (tiny 128x128 frames through the CoreML backend vsprocess uses)
+import sys, os, atexit
+import vst_common as T
+core, n = T.load_plugins()
+import vapoursynth as vs
+# Same guard vsprocess uses to skip the CoreML/ORT teardown crash. It must be
+# registered AFTER vapoursynth is imported: atexit runs last-in-first-out, and
+# vapoursynth's own cleanup (the part that crashes) has to run after this one.
+atexit.register(lambda: os._exit(0))
+import vsmlrt                      # must be imported after the plugins are loaded
+from vsmlrt import Backend
+
+key = sys.argv[1]
+be = Backend.ORT_COREML()
+def gray(): return core.std.BlankClip(format=vs.GRAYS, width=128, height=128, length=2, color=0.5)
+def rgb():  return core.std.BlankClip(format=vs.RGBS,  width=128, height=128, length=2, color=[0.5, 0.4, 0.3])
+
+TESTS = {
+    "artcnn-r8f64": ("ArtCNN R8F64 (vsprocess artcnn)", lambda: vsmlrt.ArtCNN(gray(), model=vsmlrt.ArtCNNModel.ArtCNN_R8F64, backend=be)),
+    "artcnn-c4f32": ("ArtCNN C4F32", lambda: vsmlrt.ArtCNN(gray(), model=vsmlrt.ArtCNNModel.ArtCNN_C4F32, backend=be)),
+    "realesrgan":   ("RealESRGAN Ani4Kv2 Compact", lambda: vsmlrt.RealESRGAN(rgb(), model=vsmlrt.RealESRGANModel.Ani4Kv2_G6i2_Compact, backend=be)),
+    "cugan":        ("Real-CUGAN 2x", lambda: vsmlrt.CUGAN(rgb(), scale=2, backend=be)),
+    "dpir":         ("DPIR drunet_color", lambda: vsmlrt.DPIR(rgb(), strength=5.0, model=vsmlrt.DPIRModel.drunet_color, backend=be)),
+    "scunet":       ("SCUNet color real psnr", lambda: vsmlrt.SCUNet(rgb(), model=vsmlrt.SCUNetModel.scunet_color_real_psnr, backend=be)),
+}
+label, fn = TESTS[key]
+keep = T.check(f"AI inference (CoreML): {label}", fn, frames=1)   # keep the node alive until exit
+T.emit("DONE")
+PYEOF
+
+# run_py <label> <script> [args...]  — streams PASS/FAIL/WARN/INFO lines from a
+# test script, and reports crashes / timeouts. Set CRASH_WARN=1 to downgrade a
+# crash to a warning, PY_TIMEOUT=<sec> to change the 900 s limit.
+run_py() {
+    local label="$1" script="$2"; shift 2
+    local rc=0 finished=0 tag msg limit="${PY_TIMEOUT:-900}"
+    while IFS='|' read -r tag msg; do
+        case "$tag" in
+            PASS) P "$msg" ;;
+            FAIL) F "$msg" ;;
+            WARN) W "$msg" ;;
+            INFO) INFO "$msg" ;;
+            DONE) finished=1 ;;
+            RC)   rc="$msg" ;;
+        esac
+    done < <(
+        exec 2>/dev/null   # hide the shell's own "Segmentation fault" job message
+        PYTHONPATH="$TESTDIR:$BUNDLE/scripts" "$PYTHON" -X faulthandler "$TESTDIR/$script" "$@" 2>"$TESTDIR/$label.err" &
+        pid=$!
+        ( sleep "$limit"; kill -ALRM "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+        wd=$!
+        r=0; wait "$pid" || r=$?
+        kill "$wd" 2>/dev/null || true
+        echo "RC|$r"
+    )
+    if [ "$rc" -ge 128 ]; then
+        local sig=$((rc - 128)) name
+        case "$sig" in 11) name=SIGSEGV;; 10) name=SIGBUS;; 6) name=SIGABRT;; 14) name=SIGALRM;; *) name="signal $sig";; esac
+        if [ "$sig" = 14 ]; then
+            F "$label: timed out after ${limit}s"
+        elif [ "$finished" -eq 1 ]; then
+            EXIT_CRASHES=$((EXIT_CRASHES + 1))
+            INFO "$label: interpreter crashed on exit ($name) after finishing"
+        else
+            if [ "${CRASH_WARN:-0}" = 1 ]; then W "$label: crashed ($name) before finishing"; else F "$label: crashed ($name) before finishing"; fi
+            INFO "$(grep -m3 -E '^  File ' "$TESTDIR/$label.err" 2>/dev/null | sed 's/^ *//' | tr '\n' ' ' | cut -c1-220)"
+        fi
+    elif [ "$rc" -ne 0 ]; then
+        F "$label: script exited with status $rc"
+        INFO "$(grep -v -i deprecat "$TESTDIR/$label.err" 2>/dev/null | tail -1 | cut -c1-200)"
+    fi
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3. Python modules
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Python modules"
+run_py modules t_modules.py load \
+    vsmlrt havsfunc mvsfunc adjust vstools vskernels vsexprtools vsrgtools vsmasktools vsaa vsdeband \
+    vsdeinterlace vsdenoise vs_temporalfix vsanalog numpy vspreview:0 PyQt6.QtCore:0
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4. Plugins
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Plugins"
+run_py plugins     t_plugins.py "$BUNDLE"
+run_py autoload    t_autoload.py
+run_py placebo     t_placebo.py "$BUNDLE"
+run_py idempotence t_idem.py
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5. Test sources
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Generating sources"
+IL_SRC="$TESTDIR/interlaced.mkv"; TC_SRC="$TESTDIR/telecine.mkv"; PR_SRC="$TESTDIR/progressive.mkv"
+SRC_OK=1
+
+# Interlaced 480i NTSC + audio (testsrc2 has vertical motion -> real combing)
+if ffmpeg -y -loglevel error \
+    -f lavfi -i "testsrc2=size=720x480:rate=60000/1001,tinterlace=interleave_top,setfield=tff" \
+    -f lavfi -i "sine=f=440:r=48000" \
+    -map 0:v -map 1:a \
+    -vcodec mpeg2video -flags +ilme+ildct -field_order tt -t 12 \
+    -acodec aac -ac 2 "$IL_SRC"; then
+    P "interlaced.mkv (480i TFF, 29.97 fps, 12s, aac)"
+else
+    F "interlaced.mkv generate failed"; SRC_OK=0
+fi
+
+# Telecine 3:2 pulldown + audio
+if ffmpeg -y -loglevel error \
+    -f lavfi -i "testsrc2=size=720x480:rate=24000/1001" \
+    -f lavfi -i "sine=f=880:r=48000" \
+    -map 0:v -map 1:a \
+    -vf "telecine=pattern=23" -r 30000/1001 -t 12 \
+    -vcodec mpeg2video -acodec aac -ac 2 "$TC_SRC"; then
+    P "telecine.mkv (3:2 pulldown, 12s, aac)"
+else
+    F "telecine.mkv generate failed"; SRC_OK=0
+fi
+
+# Progressive noisy source for the denoise/deband/filter tests
+if ffmpeg -y -loglevel error \
+    -f lavfi -i "testsrc2=size=720x480:rate=24000/1001,noise=alls=20:allf=t+u,format=yuv420p" \
+    -vcodec libx264 -crf 14 -t 3 "$PR_SRC"; then
+    P "progressive.mkv (noisy 480p24, 3s, h264)"
+else
+    F "progressive.mkv generate failed (libx264?)"; SRC_OK=0
+fi
+
+if [ "$SRC_OK" -eq 0 ]; then
+    F "cannot continue without test sources"
+    printf '\n'; printf '  Passed: %d   Warnings: %d   Failed: %d\n\n' "$OK" "$WARN" "$FAIL"
+    exit 1
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6. Filter smoke tests
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Filter smoke tests (plugins + havsfunc)"
+run_py smoke t_smoke.py "$IL_SRC" "$TC_SRC" "$PR_SRC" "$TESTDIR/bsindex"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 7. vsdetect / vsprocess --info
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "vsdetect and source detection"
+
+detect_check() {  # label file expected-status-regex
+    local label="$1" file="$2" want="$3" json status fo
+    json=$("$VSDETECT" "$file" --json 2>/dev/null | sed -n '/^{/,$p' || true)
+    status=$(printf '%s' "$json" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
+    fo=$(printf '%s' "$json" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin).get("detected_fo",""))' 2>/dev/null || true)
+    if [ -z "$status" ]; then
+        F "vsdetect --json: no valid JSON for $label"
+    elif printf '%s' "$status" | grep -qiE "$want"; then
+        P "vsdetect: $label -> status=$status field-order=${fo:-?}"
+    else
+        F "vsdetect: $label -> status=$status (expected $want)"
+    fi
+}
+detect_check "interlaced source" "$IL_SRC" "interlaced"
+_tc_json=$("$VSDETECT" "$TC_SRC" --json 2>/dev/null | sed -n '/^{/,$p' || true)
+INFO "telecined test source detected as: $(printf '%s' "$_tc_json" | "$PYTHON" -c 'import sys,json; d=json.load(sys.stdin); print(d.get("status"), "rep_ratio=%s" % d.get("rep_ratio"))' 2>/dev/null || echo '?') (not asserted: ffmpeg's synthetic pulldown is not a reliable stand-in for a real DVD)"
+detect_check "progressive source" "$PR_SRC" "progressive"
+
+FAST=$("$VSDETECT" "$IL_SRC" --fast 2>/dev/null | tail -1 || true)
+if printf '%s' "$FAST" | grep -qE '^[0-9]+\|[0-9]+\|'; then
+    P "vsdetect --fast: $FAST"
+else
+    F "vsdetect --fast: unexpected output: $FAST"
+fi
+
+info_check() {  # label file regex
+    local out
+    out=$("$VSPROCESS" "$2" "$TESTDIR/info.mkv" --info 2>&1 || true)
+    if printf '%s' "$out" | grep -qiE "$3"; then
+        P "vsprocess --info: $1 -> $(printf '%s' "$out" | grep -m1 -E 'Mode:' | sed 's/^ *//')"
+    else
+        F "vsprocess --info: $1: no '$3' in output"
+    fi
+}
+info_check "interlaced source" "$IL_SRC" "Interlaced"
+info_check "progressive source" "$PR_SRC" "Progressive"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 8. vsprocess dry-runs: generate the .vpy and build the full filter graph
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "vsprocess dry-runs (script generation + graph construction)"
+DRY_N=0
+dry_run() {  # label src flags...
+    local label="$1" src="$2"; shift 2
+    DRY_N=$((DRY_N + 1))
+    local log="$TESTDIR/dry_${DRY_N}.log"
+    if "$VSPROCESS" "$src" "$TESTDIR/dry_${DRY_N}.mkv" "$@" --start 0 --duration 3 --dry-run >"$log" 2>&1 \
+       && ! grep -qE 'Script evaluation failed|Traceback|Python exception' "$log"; then
+        P "dry-run: $label"
+    else
+        F "dry-run: $label"
+        INFO "$(grep -m1 -E 'Python exception|rror' "$log" | sed 's/^ *//' | cut -c1-170)"
+    fi
+}
+NOAI="--nnedi3fix --no-shader"
+
+dry_run "Mode 0 progressive"             "$IL_SRC" --progressive $NOAI
+dry_run "Mode 1 ivtc"                    "$TC_SRC" --ivtc $NOAI
+dry_run "Mode 2 bob (QTGMC)"             "$IL_SRC" --interlaced $NOAI
+dry_run "Mode 2b bwdif"                  "$IL_SRC" --bwdif $NOAI
+dry_run "Mode 4 hybrid"                  "$IL_SRC" --hybrid $NOAI
+dry_run "Mode 4 hybrid + bwdif"          "$IL_SRC" --hybrid --bwdif $NOAI
+# (Mode 3 vfr is not dry-run: it needs the real pass-1 metrics file; see the encodes below)
+dry_run "all cleanup options together"   "$IL_SRC" --interlaced --deband --cnr --chroma-shift --denoise --crop 8:8:0:0 $NOAI
+dry_run "encoder / audio options"        "$IL_SRC" --progressive --encoder libx264 --crf 18 --preset medium --audio-opus $NOAI
+if [ "$QUICK" -eq 0 ]; then
+    dry_run "--deband"                   "$IL_SRC" --progressive --deband $NOAI
+    dry_run "--cnr"                      "$IL_SRC" --progressive --cnr $NOAI
+    dry_run "--chroma-shift"             "$IL_SRC" --progressive --chroma-shift $NOAI
+    dry_run "--denoise"                  "$IL_SRC" --progressive --denoise $NOAI
+    dry_run "--crop 8:8:0:0"             "$IL_SRC" --progressive --crop 8:8:0:0 $NOAI
+    dry_run "--tfm-sensitive (ivtc)"     "$TC_SRC" --ivtc --tfm-sensitive $NOAI
+    dry_run "--no-model --upscale-2"     "$IL_SRC" --progressive --upscale-2 --no-model --nnedi3fix
+    for m in artcnn realesrgan cugan dpir scunet none; do
+        dry_run "--upscale-2 --model $m" "$IL_SRC" --progressive --upscale-2 --model "$m" --nnedi3fix
+    done
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 9. vsprocess real encodes
+# ══════════════════════════════════════════════════════════════════════════════
+fps_of()    { ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$1" 2>/dev/null; }
+size_of()   { ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$1" 2>/dev/null; }
+has_audio() { ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$1" 2>/dev/null; }
+n_frames()  { ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$1" 2>/dev/null; }
+
+fps_close() {  # a/b vs c/d, tolerance 0.05 fps (mkv timestamps are rounded to ms)
+    awk -v a="$1" -v b="$2" 'function v(x,  p) { split(x, p, "/"); return (p[2] > 0) ? p[1] / p[2] : p[1] }
+                             BEGIN { d = v(a) - v(b); if (d < 0) d = -d; exit !(d < 0.05) }'
+}
+
+# run_mode <label> <src> <vsprocess flags...>
+#   env: EXPECT_FPS=<r_frame_rate>  EXPECT_SIZE=<WxH>  RUN_DUR=<seconds>  WITH_MODEL=1 (do not pass --no-shader)
+run_mode() {
+    local label="$1" src="$2"; shift 2
+    local out="$TESTDIR/${label}.mkv" dur="${RUN_DUR:-3}" noai="--no-shader"
+    [ "${WITH_MODEL:-0}" = 1 ] && noai=""
+    if "$VSPROCESS" "$src" "$out" "$@" --nnedi3fix $noai --start 0 --duration "$dur" >"$TESTDIR/${label}.log" 2>&1; then
+        local fps frames audio size msg ok=1
+        fps=$(fps_of "$out"); frames=$(n_frames "$out"); audio=$(has_audio "$out"); size=$(size_of "$out")
+        msg="$label: ${frames} frames @ ${fps}  ${size}  audio=${audio:-NONE}"
+        [ -n "$audio" ] || ok=0
+        [ "${frames:-0}" -gt 0 ] 2>/dev/null || ok=0
+        if [ -n "${EXPECT_FPS:-}" ] && ! fps_close "$fps" "$EXPECT_FPS"; then ok=0; msg="$msg  (expected fps $EXPECT_FPS)"; fi
+        if [ -n "${EXPECT_SIZE:-}" ] && [ "$size" != "$EXPECT_SIZE" ]; then ok=0; msg="$msg  (expected $EXPECT_SIZE)"; fi
+        if [ "$ok" -eq 1 ]; then P "$msg"; else F "$msg"; fi
+    else
+        F "$label: vsprocess exited non-zero"
+        INFO "$(grep -v '^$' "$TESTDIR/${label}.log" | tail -1 | cut -c1-170)"
+    fi
+}
+
+if [ "$QUICK" -eq 0 ]; then
+    SEC "vsprocess encodes (3 s each, real vspipe | ffmpeg)"
+    # Expected fps:  Mode0 -> 30000/1001  Mode1 -> 24000/1001  Modes 2/2b/4 -> 60000/1001
+    EXPECT_FPS=30000/1001 run_mode "Mode0-progressive"  "$IL_SRC" --progressive
+    EXPECT_FPS=60000/1001 run_mode "Mode2-bob-qtgmc"    "$IL_SRC" --interlaced
+    EXPECT_FPS=60000/1001 run_mode "Mode4-hybrid"       "$IL_SRC" --hybrid
+    EXPECT_FPS=60000/1001 run_mode "Mode4-hybrid-bwdif" "$IL_SRC" --hybrid --bwdif
+    EXPECT_FPS=60000/1001 run_mode "Mode2b-bwdif"       "$IL_SRC" --bwdif
+    EXPECT_FPS=24000/1001 run_mode "Mode1-ivtc"         "$TC_SRC" --ivtc
+    EXPECT_FPS=60000/1001 run_mode "Mode2-denoise"      "$IL_SRC" --interlaced --denoise
+    run_mode "Mode2-cleanup-stack" "$IL_SRC" --interlaced --deband --cnr --chroma-shift --denoise
+    if [ -f "$BUNDLE/plugins/libtivtc.dylib" ]; then
+        # Mode 3 VFR: real short encode (Pass 1 must run to generate metrics)
+        run_mode "Mode3-vfr" "$TC_SRC" --vfr
+    else
+        printf '  (skipped Mode3-vfr — libtivtc.dylib not found)\n'
+    fi
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 10. AI models
+# ══════════════════════════════════════════════════════════════════════════════
+if [ "$NO_AI" -eq 0 ]; then
+    SEC "AI models (CoreML / ONNX Runtime, 128x128 frames)"
+    EXIT_BEFORE_AI=$EXIT_CRASHES
+    for m in artcnn-r8f64 artcnn-c4f32 realesrgan cugan dpir scunet; do
+        run_py "ai-$m" t_ai.py "$m"
+    done
+    AI_CRASHES=$((EXIT_CRASHES - EXIT_BEFORE_AI))
+    if [ "$AI_CRASHES" -gt 0 ]; then
+        W "$AI_CRASHES AI run(s) crashed at interpreter exit (CoreML/ORT teardown) after finishing; vsprocess hides this with os._exit(0)"
+    fi
+    SEC "vsprocess AI encode (1 s, 2x ArtCNN)"
+    EXPECT_SIZE=1440x960 RUN_DUR=1 WITH_MODEL=1 run_mode "AI-artcnn-2x" "$IL_SRC" --progressive --upscale-2 --model artcnn
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Summary
+# ══════════════════════════════════════════════════════════════════════════════
+SEC "Results"
+if [ "$EXIT_CRASHES" -gt 0 ] && [ "$NO_AI" -eq 1 ]; then
+    W "$EXIT_CRASHES test process(es) crashed at interpreter exit after finishing (see ℹ lines above)"
+fi
+printf '  Passed: %d   Warnings: %d   Failed: %d\n' "$OK" "$WARN" "$FAIL"
+if [ "$FAIL" -eq 0 ]; then
+    if [ "$WARN" -eq 0 ]; then
+        printf '  \033[32mAll tests passed ✓\033[0m\n'
+    else
+        printf '  \033[33mTests passed, but with warnings.\033[0m\n'
+    fi
+else
+    printf '  \033[31mSome tests FAILED ✗\033[0m\n'
+fi
+printf '\n'
+[ "$FAIL" -eq 0 ] || exit 1
+exit 0
